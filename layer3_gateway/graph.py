@@ -723,6 +723,28 @@ class Gateway:
         safe["ms"] = ms
         return safe
 
+    def remember_turn(self, conversation_id, speaker, text, borrower_id=None):
+        """Put a turn that did NOT go through handle() into the conversation window, e.g. a voice bot's own spoken line, so Layer 1 reads it as the PREVIOUS turn of the customer's next
+        message (a bare 'Pooja.' is only recognised as a name after the question that asked for it). No detection, no model, no audit event: for text that is not customer data (the bot's
+        placeholder-free line) or is already inside the trust boundary. Same limits as handle(): valid ids, text length cap, encodable, borrower not erased. Returns True if remembered."""
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_MESSAGE_CHARS or not self._encodable(text):
+            return False
+        if not _is_id(conversation_id) or not (borrower_id is None or _is_id(borrower_id)) or not isinstance(speaker, str) or not speaker:
+            return False
+        try:
+            with self._stripe(conversation_id):
+                if self._sync_in(conversation_id, borrower_id):                       # the vault says this borrower is erased: remember nothing
+                    return False
+                h = self.history.setdefault(conversation_id, [])
+                h.append({"speaker": speaker, "text": text}); del h[:-HISTORY_TURNS]
+                self.turns[conversation_id] = self.turns.get(conversation_id, 0) + 1
+                self.last_seen[conversation_id] = self.clock()
+                self.owner_of.setdefault(conversation_id, borrower_id if borrower_id is not None else f"conv:{conversation_id}")
+            self._sync_out(conversation_id, borrower_id)
+            return True
+        except Exception:                                                              # a convenience: it must never break a call
+            return False
+
     @staticmethod
     def _encodable(text):
         try:

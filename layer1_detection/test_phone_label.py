@@ -116,6 +116,12 @@ def test_marathi_and_hindi_number_words():
     assert labels("तुमचा मोबाईल क्रमांक लोन खात्याशी जोडलेला", "9876543210") == ["PHONE"]
 
 
+def test_my_number_in_the_customers_own_turn_beats_a_loan_mention_in_the_greeting():
+    assert labels("Hello, this is Greenfield Credit about your personal loan.", "My number is 9876543210") == ["PHONE"]
+    assert labels("Hello, this is Greenfield Credit about your personal loan.", "my mobile number is 9876543210") == ["PHONE"]
+    assert labels("Hello, about your loan.", "my loan number is 9876543210") == ["LOAN"]            # an explicit loan cue in the same turn still wins
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

@@ -31,7 +31,7 @@ _CUES = [
     ("LOAN", re.compile(r"loan\s+(?:account|acct|a/c)|\bloan\b|\blan\b|agreement|application\s+(?:no|number|id)|\breference\b|\bref\b|लोन|ऋण|एग्रीमेंट|ಸಾಲ|கடன்")),
     ("AADHAAR", re.compile(r"aadhaar|aadhar|adhar|uidai|आधार|ಆಧಾರ್|ஆதார்")),
     ("PAN", re.compile(r"\bpan\b|permanent account|पैन|ಪ್ಯಾನ್|பான்")),
-    ("PHONE", re.compile(r"mobile|phone|contact|whatsapp|\byour number\b|alternate number|other number|registered number|which number|\bcall (?:me|you) on\b|मोबाइल|मोबाईल|फोन|संपर्क|ಮೊಬೈಲ್|ಫೋನ್|மொபைல்|தொலைபேசி|போன்")),
+    ("PHONE", re.compile(r"mobile|phone|contact|whatsapp|\byour number\b|\bmy number\b|alternate number|other number|registered number|which number|\bcall (?:me|you) on\b|मोबाइल|मोबाईल|फोन|संपर्क|ಮೊಬೈಲ್|ಫೋನ್|மொபைல்|தொலைபேசி|போன்")),
     ("ACCOUNT", re.compile(r"account|\ba/c\b|\bacct\b|bank|debit|खाता|अकाउंट|ಖಾತೆ|ಅಕೌಂಟ್|கணக்கு|அக்கவுண்ட்")),
 ]
 _PARTIAL = re.compile(r"\b(last|ending|ends|end)\b|\blast\s+(?:4|four)\b|आखिरी|अंतिम|ಕೊನೆಯ|கடைசி")
