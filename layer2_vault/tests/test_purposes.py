@@ -1,5 +1,4 @@
 """One list of purposes for the whole project: Layer 2 and Layer 4 must agree (they drifted once: Layer 4 allowed 'dispute', the vault did not)."""
-import os
 
 from layer2_vault.compat import ModularVault
 from layer2_vault.config.settings import Settings

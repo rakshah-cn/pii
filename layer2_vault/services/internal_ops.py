@@ -72,10 +72,12 @@ class InternalOps:
     # ---- where does a value we hold still appear in `text`?  only (token, start, end) leave the vault
     @staticmethod
     def _hits(rows_values, text, min_len):
-        hits, digit_pos = [], [(i, ch) for i, ch in enumerate(text) if ch.isdigit()]
+        from ..core.sealed_match import ascii_digits
+        digit_text = ascii_digits(text)                                       # one character for one character: positions are unchanged. A number held in another digit script is still found.
+        hits, digit_pos = [], [(i, ch) for i, ch in enumerate(digit_text) if ch.isdigit()]
         stream = "".join(ch for _, ch in digit_pos)
         for tok, v in rows_values:
-            dv = re.sub(r"\D", "", v)
+            dv = re.sub(r"\D", "", ascii_digits(v))
             if len(dv) >= 6 and len(dv) >= 0.8 * len(re.sub(r"[\s-]", "", v)):
                 j = stream.find(dv)
                 while j != -1:

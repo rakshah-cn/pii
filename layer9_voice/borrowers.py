@@ -29,13 +29,30 @@ def source():
     return "local" if os.path.exists(LOCAL) else ("example" if os.path.exists(EXAMPLE) else "none")
 
 
+_LOAD_ERROR = [None]
+
+
+def load_error():
+    """None, or a short code when the borrower file could not be read on the last load()."""
+    return _LOAD_ERROR[0]
+
+
 def load():
+    """The borrower list. A damaged file gives an empty list and a load_error() code instead of an exception: it used to make /voice/status, /voice/borrowers and /voice/settings return 500."""
     path = LOCAL if os.path.exists(LOCAL) else (EXAMPLE if os.path.exists(EXAMPLE) else None)
+    _LOAD_ERROR[0] = None
     if path is None:
         return []
-    with open(path, encoding="utf-8") as f:
-        rows = json.load(f)
-    return rows if isinstance(rows, list) else []
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows = json.load(f)
+    except (ValueError, OSError):
+        _LOAD_ERROR[0] = "borrower_file_unreadable"
+        return []
+    if not isinstance(rows, list):
+        _LOAD_ERROR[0] = "borrower_file_not_a_list"
+        return []
+    return [r for r in rows if isinstance(r, dict) and "id" in r and "name" in r]
 
 
 def mask_phone(p):
@@ -54,7 +71,7 @@ def _int(v, lo, hi, field, errs, where):
         return None
     try:
         n = int(float(str(v).replace(",", "").strip()))
-    except ValueError:
+    except (ValueError, OverflowError):                                           # 'abc', 'nan', and '1e999' (int(inf) raises OverflowError, not ValueError)
         errs.append(f"{where}: {field} must be a number")
         return None
     if not lo <= n <= hi:

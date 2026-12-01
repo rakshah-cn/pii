@@ -1,9 +1,6 @@
 """Phase 6: encrypted backups, verified restores, and what a restore does and does not undo."""
 import os
-import shutil
-import sqlite3
 import tempfile
-import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 from layer2_vault.config.settings import Settings

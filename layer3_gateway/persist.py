@@ -32,9 +32,10 @@ class _StripBorrowerId:
 
 
 class LogPersistence:
-    def __init__(self, adapter, registry, audit_logger, registry_path=None, store="logs", save_every=1, max_remembered=200_000):
+    def __init__(self, adapter, registry, audit_logger, registry_path=None, store="logs", save_every=1, max_remembered=200_000, consent_registry=None):
         self.adapter, self._store_adapter = adapter, _StripBorrowerId(adapter)
         self.registry, self.audit, self.registry_path, self.store, self.save_every = registry, audit_logger, registry_path, store, save_every
+        self.consent_registry = consent_registry          # Layer 4 ConsentRegistry (e.g. PgConsentRegistry): a claimed / required consent_id is CONFIRMED against it; None = claims are only recorded
         self.stats = Counter()
         self._lock, self._written, self._since_save = threading.Lock(), collections.OrderedDict(), 0
         self.max_remembered = max_remembered                              # ids remembered to refuse a duplicate write: the OLDEST are forgotten past this (a retry that old is not a retry)
@@ -48,7 +49,7 @@ class LogPersistence:
                 return False                                                  # the same request id is never written twice
             tag = new_tag(purpose, consent_id=consent_id, explicit=False, note="gateway transcript", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), borrower_id=borrower_id)
             rec = {"id": rid, "conversation_id": conversation_id, "borrower_id": borrower_id, "text": masked_text, "reply_masked": reply_masked, "consent": tag}
-            if not guarded_write(self.store, rec, self._store_adapter, self.audit):
+            if not guarded_write(self.store, rec, self._store_adapter, self.audit, self.consent_registry):
                 self.stats["rejected_or_failed"] += 1
                 return False                                                  # not written -> not registered
             self.registry.add_borrower(borrower_id)

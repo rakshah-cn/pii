@@ -39,8 +39,9 @@ class VaultClient(ModularVault):
         strict=True raises VaultDenied('borrower_not_active') for a borrower that is erased / being erased."""
         return self.svc.context.load(self._owner(borrower_id, conversation_id), conversation_id, _GATEWAY, newer_than, strict)
 
-    def save_context(self, conversation_id, borrower_id, state):
-        return self.svc.context.save(self._owner(borrower_id, conversation_id), conversation_id, state, _GATEWAY)
+    def save_context(self, conversation_id, borrower_id, state, ttl_seconds=None):
+        """ttl_seconds: this write expires that many seconds from now (the vault's retention policy is the ceiling; None = the policy's value)."""
+        return self.svc.context.save(self._owner(borrower_id, conversation_id), conversation_id, state, _GATEWAY, ttl_seconds)
 
     def rehydrate_many(self, conversation_id, tokens, borrower_id=_ALL, purpose=None):
         """{token: value or None}. None = the vault refused THAT token (revoked, expired, erased, unknown, ANOTHER BORROWER'S, or made for ANOTHER PURPOSE); a vault that is down or a

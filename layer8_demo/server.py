@@ -13,6 +13,8 @@ import secrets
 import json
 import os
 import random
+import hmac
+import ipaddress
 import re
 import shutil
 import subprocess
@@ -30,7 +32,8 @@ os.chdir(_ROOT)                                                        # the lay
 
 import common.llm  # noqa: F401,E402  (loads .env; secrets are never printed or returned)
 
-os.environ.setdefault("LINEAGE_HMAC_KEY", uuid.uuid4().hex)           # demo process only: avoids the dev-key warning
+if not os.environ.get("COMPLIANCE_DB_URL"):                            # file mode: a per-process key avoids the dev-key warning. PostgreSQL mode keeps lineage across restarts, so its key must be stable (shared/compliance_db)
+    os.environ.setdefault("LINEAGE_HMAC_KEY", uuid.uuid4().hex)
 
 from fastapi import FastAPI, HTTPException                              # noqa: E402
 from fastapi.responses import FileResponse                              # noqa: E402
@@ -45,13 +48,18 @@ from layer4_consent.guard import guarded_write                          # noqa: 
 from layer4_consent.write_guard import new_tag                          # noqa: E402
 from layer5_lineage.registry import LineageRegistry, ref                # noqa: E402
 from layer6_erasure.adapters import JsonlStore, StoreCatalog            # noqa: E402
-from layer6_erasure.agent import build_agent, erase                     # noqa: E402
+from layer6_erasure.agent import build_agent, erase, make_discovery       # noqa: E402
 from layer6_erasure.embed import embed                                  # noqa: E402
 from layer6_erasure.vault_adapter import get_vault                      # noqa: E402
+from layer3_gateway import pg_stack                                     # noqa: E402
 from layer7_audit.chain import AuditLog                                 # noqa: E402
+from layer7_audit.pg_chain import PgAuditLog                            # noqa: E402
+from layer2_vault.api.routes import AuthThrottle                                   # noqa: E402  (the vault's bounded failed-login counter)
+from layer7_audit import signing                                                  # noqa: E402
 from layer7_audit.proof import render_proof                             # noqa: E402
 
 from layer8_demo import ui_content                                     # noqa: E402
+from layer8_demo.pg_cases import CaseRepo                               # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -106,39 +114,146 @@ class Workspace:
         self.id = "WS" + uuid.uuid4().hex[:6]
         self.root = os.path.join(UI_ROOT, self.id)
         os.makedirs(os.path.join(self.root, "debug_dump"), exist_ok=True)
-        self.vault, self.vault_kind = get_vault()
-        self.audit = EnrichedAuditLog(os.path.join(self.root, "audit_log.jsonl"))
+        self.vault, self.vault_kind = get_vault()                                 # PostgreSQL when VAULT_DB_URL is set (get_vault -> VaultClient reads it)
+        self.pg = pg_stack.build_stack(audit_cls=EnrichedPgAuditLog, mixed_catalog=True)    # None unless COMPLIANCE_DB_URL is set
+        if self.pg is not None:                                                   # PostgreSQL mode: audit chain, lineage and the masked logs live in the database (vectors / eval sets stay mock files on purpose)
+            self.audit, self.reg, self.logs = self.pg.audit, self.pg.registry, self.pg.logs
+            self.catalog_cls, self.consent_registry = self.pg.catalog_cls, self.pg.consent
+        else:
+            self.audit = EnrichedAuditLog(os.path.join(self.root, "audit_log.jsonl"))
+            self.reg = LineageRegistry()
+            self.logs = JsonlStore(os.path.join(self.root, "logs.jsonl"), "logs", "logs")
+            self.catalog_cls, self.consent_registry = StoreCatalog, None
         self.events = Events(sink=Layer7Sink(self.audit))
-        self.gw = Gateway(detector=DET["det"], vault=self.vault, events=self.events, llm=_llm)
-        self.reg = LineageRegistry()
-        self.logs = JsonlStore(os.path.join(self.root, "logs.jsonl"), "logs", "logs")
-        self.vecs = JsonlStore(os.path.join(self.root, "vectors.jsonl"), "vector_store", "vector_store")
-        self.evals = JsonlStore(os.path.join(self.root, "eval_sets.jsonl"), "eval_sets", "eval_sets")
+        self.gw = Gateway(detector=DET["det"], vault=self.vault, events=self.events, llm=_llm, persistence=False)   # this server writes its own records (with demo fields) below: no automatic persistence
+        if self.pg is not None:                                                   # vectors and eval sets are database stores too (embeddings as double precision[]); only the 'unmapped' crash-dump folder stays files, on purpose
+            self.vecs, self.evals = self.pg.vectors, self.pg.evals
+        else:
+            self.vecs = JsonlStore(os.path.join(self.root, "vectors.jsonl"), "vector_store", "vector_store")
+            self.evals = JsonlStore(os.path.join(self.root, "eval_sets.jsonl"), "eval_sets", "eval_sets")
         self.adapters = {"logs": self.logs, "vector_store": self.vecs, "eval_sets": self.evals}
         self.borrowers = collections.OrderedDict()
         self.privacy = []                                                      # privacy requests (maker-checker workflow), all borrowers
         self.next_case, self.last = 1041, None
+        if self.pg is not None:                                                # lineage survives a restart, so record ids ('log-1041-001') must not repeat: continue after the highest case already registered
+            used = [int(m.group(1)) for r in self.reg.owner for m in [re.search(r"-([0-9]{4,})(?:-|$)", r)] if m]
+            self.next_case = max(self.next_case, max(used, default=0) + 1)
+        self.cases = CaseRepo(self.pg.cfg.dsn, self.pg.cfg.comp_schema) if self.pg is not None else None
+        if self.pg is not None:                                                # borrower_record / borrower_footprint: one place to see everything stored for a borrower (needs the rights to create views; skipped otherwise)
+            try:
+                import psycopg
+                from shared.compliance_db.views import create_borrower_views, vault_schema_from_env
+                with psycopg.connect(self.pg.cfg.dsn, autocommit=True) as _c:
+                    create_borrower_views(_c, vault_schema_from_env(), self.pg.cfg.comp_schema, self.pg.cfg.logs_schema)
+            except Exception:                                                  # noqa: BLE001  (a convenience view must never stop the server)
+                pass
+        if self.cases is not None:                                             # PostgreSQL mode: the case list, case numbers and privacy requests are DATABASE records and survive a restart
+            self._restore()
+
+    def _restore(self):
+        for row in self.cases.load_cases():
+            s = Session(self, None, row["profile"], restore=row)
+            self.borrowers[s.sid] = s
+            self._rebuild_history(s)
+            self.next_case = max(self.next_case, s.case + 1)
+        self.privacy = self.cases.load_requests()
+        self.last = next((x for x in self.borrowers.values() if not x.erased), None) or next(iter(self.borrowers.values()), None)
+
+    def _rebuild_history(self, s):
+        """A restored case's conversation view, from what the database holds: the MASKED records. The typed text and the per-stage detail were never stored, so they are not shown."""
+        if s.erased:                                                           # an erased case shows only that its messages existed
+            s.history = [{"turn": i, "message_id": f"msg-{i:03d}", "ts": s.created_at, "speaker": "Customer", "status": "erased"} for i in range(1, s.n + 1)]
+            return
+        rows = list(self.logs.records_for(s.CID))
+        times = self.cases.log_times([r[0] for r in rows])
+        bh = self.audit.hash_borrower(s.B)[:16]
+        for rid, text, meta in rows:
+            m = re.search(r"-(\d+)$", rid)
+            n = int(m.group(1)) if m else len(s.history) + 1
+            c = meta.get("consent") or {}
+            toks = sorted(set(re.findall(r"<[A-Z_]+_\d+>", meta.get("text") or "")))
+            s.history.append({"turn": n, "speaker": meta.get("speaker") or "Customer", "text": "", "status": "ok", "reason": None, "request_id": None, "ts": times.get(rid, s.created_at), "conversation_id": s.CID,
+                              "borrower_hash": bh, "purpose": c.get("purpose"), "canonical_purpose": c.get("purpose"), "consent_id": c.get("consent_id"), "message_id": f"msg-{n:03d}",
+                              "l1": {"spans": [], "ms": None}, "l2": {"tokens_this_message": toks, "entries": [], "keys": [], "vault": self.vault_kind},
+                              "l3": {"status": "ok", "reason": None, "trace": [], "retries": 0, "warnings": [], "audit": None, "masked_share": None, "pre_llm_ms": None, "ms": None, "llm_live": False,
+                                     "llm_error": None, "stage_ms": {"detect": None, "tokenise": None}, "net_found": 0, "llm_saw": meta.get("text"), "reply_logged": None, "reply_borrower": "", "log_entry": None},
+                              "l4": {"purpose": c.get("purpose"), "gateway_decision": "allowed", "writes": [{"store": "logs", "id": rid, "allowed": True}]}, "l5": {"added": [ref("log", rid)]},
+                              "l7": {"events": [], "chain_len": None, "head": None}, "restored": True,
+                              "demo_note": "restored from PostgreSQL: only the masked text is stored, so the typed text and the per-stage detail of this message are not available"})
+            s.turns.append({"speaker": meta.get("speaker") or "Customer", "masked": meta.get("text")})
+
+    def save_case(self, s):
+        """PostgreSQL mode: write this case's record (ids, initials, profile, state, counters; never the name)."""
+        if self.cases is not None:
+            self.cases.save_case({"sid": s.sid, "case_no": s.case, "borrower_id": s.B, "conversation_id": s.CID, "initials": s.initials, "profile": s.profile, "state": "ERASED" if s.erased else "ACTIVE",
+                                  "n_messages": s.n, "planted": s.planted, "planted_items": s.planted_items, "last_erasure": s.last_erasure, "created_at": s.created_at})
+
+    def save_request(self, r):
+        if self.cases is not None:
+            self.cases.save_request(r)
 
     def add(self, name, profile=None):
         s = Session(self, name, profile)
         self.borrowers[s.sid] = s
         self.last = s
+        self.save_case(s)
         return s
 
     def reload_stores(self):                                                   # the erasure agent edits the files directly: refresh the in-memory copies
         for a in self.adapters.values():
             a._load()
 
+    def erasure_parts(self):
+        """(registry, audit, catalog_cls, own_login) for the Layer 6 agent. With COMPLIANCE_ERASURE_DB_URL the agent gets a fresh registry / audit chain / stores connected as the ERASURE login
+        (the rights to delete logs and lineage rows, which the gateway's own login does not have); otherwise it uses this workspace's own."""
+        if self.pg is not None and self.pg.cfg.erasure_dsn:
+            es = pg_stack.build_erasure_stack(self.pg.cfg, audit_cls=EnrichedPgAuditLog, mixed_catalog=True)
+            return es.registry, es.audit, es.catalog_cls, True
+        return self.reg, self.audit, self.catalog_cls, False
+
+    def after_erasure(self, own_login):
+        """The erasure ran on its own connection: reload this workspace's in-memory lineage from the database so it no longer holds the erased borrower."""
+        if own_login:
+            from layer5_lineage.pg_registry import PgLineageRegistry
+            from shared.compliance_db import key_for
+            self.reg = self.pg.registry = PgLineageRegistry.load_pg(self.pg.cfg.dsn, self.pg.cfg.comp_schema, key_for("lineage"))
+
+    def record_call(self, s, call_id, text, meta):
+        """PostgreSQL mode (the voice layer calls this when a call ends): store the call's outcome in the 'calls' store through the consent guard and register it in lineage."""
+        if self.pg is None:
+            return False
+        rec = {"id": call_id, "conversation_id": s.CID, "text": text, "consent": new_tag("collections", note="finished call outcome", borrower_id=s.B), **meta}
+        written = guarded_write("calls", rec, self.pg.calls, self.audit, self.consent_registry)
+        if written:
+            self.reg.register_write(s.B, "calls", call_id, masked_text=text, conversation_id=s.CID, purpose="collections")
+            self.persist_lineage()
+        return written
+
+    def persist_lineage(self):
+        """PostgreSQL mode: write the lineage changes now (only what changed). File mode saves the registry when it is needed (before an erasure)."""
+        if self.pg is not None:
+            self.reg.save()
+
 
 class Session:
     """One borrower case. Shared things (vault, audit, registry, stores, gateway, root) are read from the workspace."""
-    def __init__(self, ws, name, profile=None):
+    def __init__(self, ws, name, profile=None, restore=None):
         self.ws = ws
         self.profile = profile or {}
+        self.turns, self.values = [], collections.OrderedDict()                # values: raw -> label (server memory only; never returned)
+        self.history, self.requests, self.chunks, self.rejections = [], [], [], 0
+        if restore is not None:                                                # a case read back from PostgreSQL: ids and counters only; the name was never stored
+            self.sid, self.case, self.B, self.CID = restore["sid"], restore["case_no"], restore["borrower_id"], restore["conversation_id"]
+            self.name, self.initials, self.n, self.created_at = None, restore.get("initials") or "", restore["n_messages"], restore["created_at"]
+            self.erased, self.planted, self.planted_items, self.last_erasure = restore["state"] == "ERASED", bool(restore["planted"]), restore["planted_items"] or [], restore["last_erasure"]
+            self.chunks = [r.split(":", 1)[1] for r in ws.reg.borrower_refs.get(self.B, ()) if r.startswith("chunk:")]
+            return
+        self.created_at = time.time()
         self.sid = "C" + uuid.uuid4().hex[:6]
         self.case = ws.next_case
         ws.next_case += 1
         self.name = name
+        self.initials = "".join(w[0] for w in (name or "").split()[:2]).upper()
         self.B, self.CID = f"B-{self.sid}", f"conv-{self.sid}"
         ws.reg.add_borrower(self.B, name=name)
         ws.reg.add_conversation(self.B, self.CID)
@@ -171,6 +286,93 @@ USERS = {
 AUDIT_READ = ("auditor", "privacy_officer", "dpo")
 
 
+_SAFE_USER = re.compile(r"[A-Za-z0-9_.@\-]{1,40}")
+_SAFE_SESSION = re.compile(r"[A-Za-z0-9_.:\-]{0,64}")        # these two go into the append-only audit chain: only the shape of an id is accepted from an unauthenticated header (1 Dec audit)
+
+
+def _valid_ip(v):
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return ""
+
+
+# ---------------------------------------------------------------- who may talk to this server, and as whom (1 Dec audit)
+# Before: identity was the X-User header and a missing header meant the agent role, for ANY caller; the README told the operator to tunnel the whole port for Twilio, which put every route on the
+# internet under that default identity. Now (see layer8_demo/test_access_guard.py):
+#   * the presenter's own machine keeps header identity (the console switches Asha / Rohit / Meera that way);
+#   * anything else has NO identity unless it presents a bearer token from DEMO_USER_TOKENS ({"meera": "<24+ characters>", ...}); the token IS the identity and X-User is ignored;
+#   * without a token only the Twilio webhooks (they verify Twilio's signature themselves) and the TTS audio file (unguessable token in its name) answer.
+_LOCAL_PEERS = {"127.0.0.1", "::1", "localhost", "testclient"}              # the TCP peer ('testclient' is Starlette's in-process client: it is never a real address)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1", "testserver"}
+_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-server", "x-real-ip", "forwarded", "cf-connecting-ip", "true-client-ip", "x-original-forwarded-for")
+_PUBLIC = (("POST", re.compile(r"/voice/phone/(?:incoming|turn|status)")), ("GET", re.compile(r"/voice/phone/audio/[A-Za-z0-9_\-]{8,}\.wav")))
+ACCESS_THROTTLE = AuthThrottle(20, 60, time.time)                            # failed bearer tokens per client address
+
+
+def _host_only(host):
+    host = (host or "").strip().lower()
+    return host.split("]")[0] + "]" if host.startswith("[") else host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def _demo_tokens():
+    """{user: token} from DEMO_USER_TOKENS. Anything wrong with the setting (not JSON, not an object, an unknown / service user, a token shorter than 24 characters) grants NOTHING."""
+    raw = os.environ.get("DEMO_USER_TOKENS", "")
+    if not raw:
+        return {}
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    return {u: t for u, t in d.items() if isinstance(u, str) and USERS.get(u, {}).get("type") == "user" and isinstance(t, str) and len(t) >= 24}
+
+
+def _user_for_token(token, tokens):
+    digest, found = hashlib.sha256(token.encode()).digest(), None
+    for u, t in tokens.items():                                                 # every candidate is compared (constant time each), none is skipped
+        if hmac.compare_digest(hashlib.sha256(t.encode()).digest(), digest):
+            found = u
+    return found
+
+
+class AccessGuard:
+    """Pure ASGI, outermost. Decides whether a request has an identity at all; CaseMiddleware then stamps it on the audit records."""
+    def __init__(self, app):
+        self.app = app
+
+    async def _refuse(self, scope, send, status, detail):
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = json.dumps({"detail": detail}).encode()
+        await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"www-authenticate", b"Bearer")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        h = {k.decode().lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        peer = (scope.get("client") or ("", 0))[0]
+        method, path = (scope.get("method") or "GET").upper(), scope.get("path", "")
+        if any(method == m and p.fullmatch(path) for m, p in _PUBLIC):
+            return await self.app(scope, receive, send)
+        local = peer in _LOCAL_PEERS and not any(k in h for k in _PROXY_HEADERS) and _host_only(h.get("host")) in _LOCAL_HOSTS
+        auth, user = h.get("authorization", ""), None
+        if auth[:7].lower() == "bearer ":
+            if ACCESS_THROTTLE.blocked(peer):
+                return await self._refuse(scope, send, 429, "too_many_failed_tokens")
+            user = _user_for_token(auth[7:].strip(), _demo_tokens())
+            if user is None:
+                ACCESS_THROTTLE.failure(peer)
+                return await self._refuse(scope, send, 401, "authentication_required")
+            scope["demo_user"] = user                                           # the token's owner; X-User is ignored for this request
+        elif not local or os.environ.get("DEMO_REQUIRE_TOKENS") == "1":
+            return await self._refuse(scope, send, 401, "authentication_required")
+        await self.app(scope, receive, send)
+
+
 class CaseMiddleware:
     """Pure ASGI. Builds the request context every audit record is stamped with: user, source IP (x-forwarded-for first, as the KB's login table does), user agent, session id, W3C trace id."""
     def __init__(self, app):
@@ -179,10 +381,13 @@ class CaseMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             h = {k.decode().lower(): v.decode("latin-1") for k, v in scope["headers"]}
-            ip = (h.get("x-forwarded-for") or "").split(",")[0].strip() or (scope.get("client") or ("", 0))[0]
+            client_ip = (scope.get("client") or ("", 0))[0]
+            ip = _valid_ip((h.get("x-forwarded-for") or "").split(",")[0].strip()) or client_ip          # a spoofed header can name an address, not write text into the log
             parts = h.get("traceparent", "").split("-")
             trace = parts[1] if len(parts) == 4 and len(parts[1]) == 32 else secrets.token_hex(16)
-            ctx = {"user": h.get("x-user") or "asha", "ip": ip, "ua": h.get("user-agent", "")[:120], "session": h.get("x-session", ""), "trace_id": trace, "path": scope.get("path"), "method": scope.get("method")}
+            user = scope.get("demo_user") or h.get("x-user") or "asha"          # a bearer token's owner (set by AccessGuard) wins over the header
+            ctx = {"user": user if _SAFE_USER.fullmatch(user) else "invalid", "ip": ip, "ua": h.get("user-agent", "")[:120],
+                   "session": h.get("x-session", "") if _SAFE_SESSION.fullmatch(h.get("x-session", "")) else "", "trace_id": trace, "path": scope.get("path"), "method": scope.get("method")}
             t1, t2 = CASE.set(h.get("x-case")), REQ.set(ctx)
             try:
                 await self.app(scope, receive, send)
@@ -191,6 +396,9 @@ class CaseMiddleware:
                 REQ.reset(t2)
         else:
             await self.app(scope, receive, send)
+
+
+ERASED_HOOKS = []          # callables f(session) run after a case has been erased: other components (the voice bot) drop what they hold in memory for it (1 Dec audit)
 
 
 # event name -> (action, category, service, outcome)
@@ -203,7 +411,7 @@ ACTIONS = {
     "write_rejected": ("store.write", "consent", "layer4_consent", "denied"), "write_failed": ("store.write", "consent", "layer4_consent", "failure"),
     "erasure": ("erasure.execute", "erasure", "layer6_erasure", "success"),
     "PRIVACY_REQUEST_INITIATED": ("privacy.request.initiate", "privacy", "layer8_app", "success"), "PRIVACY_REQUEST_RECOMMENDED": ("privacy.request.recommend", "privacy", "layer8_app", "success"),
-    "PRIVACY_REQUEST_APPROVED": ("privacy.request.approve", "privacy", "layer8_app", "success"), "PRIVACY_REQUEST_REJECTED": ("privacy.request.reject", "privacy", "layer8_app", "success"),
+    "PRIVACY_REQUEST_EXECUTION_FAILED": ("privacy.request.execution_failed", "privacy", "layer8_app", "failure"), "PRIVACY_REQUEST_APPROVED": ("privacy.request.approve", "privacy", "layer8_app", "success"), "PRIVACY_REQUEST_REJECTED": ("privacy.request.reject", "privacy", "layer8_app", "success"),
     "MAKER_CHECKER_VIOLATION": ("privacy.request.approve", "privacy", "layer8_app", "denied"), "ACCESS_DENIED": ("access.check", "access", "layer8_app", "denied"),
     "AUDIT_VIEW": ("audit.record.view", "audit_access", "layer7_audit", "success"), "AUDIT_VERIFY": ("audit.chain.verify", "audit_access", "layer7_audit", "success"),
     "AUDIT_EXPORT": ("audit.export", "audit_access", "layer7_audit", "success"), "AUDIT_TAMPER_TEST": ("audit.tamper_test", "audit_access", "layer7_audit", "success"),
@@ -214,28 +422,46 @@ class EnrichedAuditLog(AuditLog):
     """Layer 7's hash chain, with the envelope a production audit record needs (see the KB's audit gaps): who (actor, role), from where (IP, session), when (explicit UTC),
     what (action, resource), outcome, and a W3C trace id so one request can be followed across services. The envelope is inside the hashed body."""
     def append(self, record):
-        ctx = REQ.get()
-        rec = dict(record)
-        kind = rec.get("event") or rec.get("kind") or rec.get("type") or ""
-        action, cat, svc, outcome = ACTIONS.get(kind, (kind.lower(), "system", "layer7_audit", "success"))
-        if kind == "erasure" and rec.get("status") != "ERASED_VERIFIED":
-            outcome = "failure"
-        if "outcome" in rec:                                                              # the gateway's own field: keep it, but never let it shadow the audit outcome
-            rec["gateway_outcome"] = rec.pop("outcome")
-        u = USERS.get(ctx["user"]) if ctx else None
-        rec.setdefault("actor", {"type": u["type"], "id": ctx["user"], "name": u["name"], "role": u["role"]} if u else {"type": "service", "id": "seed-loader", "name": "Seed loader", "role": "system"})
-        rec.setdefault("schema", "audit.v2")
-        rec.setdefault("action", action)
-        rec.setdefault("category", cat)
-        rec.setdefault("service", svc)
-        rec.setdefault("outcome", outcome)
-        rec.setdefault("env", "demo")
-        rec.setdefault("span_id", secrets.token_hex(8))
-        if ctx:
-            rec.setdefault("source", {"ip": ctx["ip"], "user_agent": ctx["ua"], "session_id": ctx["session"], "channel": "web"})
-            rec.setdefault("trace_id", ctx["trace_id"])
-        rec["ts_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-        return super().append(rec)
+        return super().append(_enrich(record))
+
+
+class EnrichedPgAuditLog(PgAuditLog):
+    """The same envelope on the PostgreSQL chain (PgAuditLog.append goes through append_many, so every record is enriched exactly once)."""
+    def append_many(self, records):
+        return super().append_many([_enrich(r) for r in records])
+
+    def lines(self):
+        """The records as JSON lines, byte-for-byte what the file version holds (for the audit export and the tamper demonstration)."""
+        return [r[0] for r in self._pg.execute(f"SELECT record FROM {self.schema}.l7_audit_log ORDER BY seq").fetchall()]
+
+
+def _audit_lines(audit):
+    return audit.lines() if hasattr(audit, "lines") else [l for l in open(audit.path, encoding="utf-8").read().splitlines() if l.strip()]
+
+
+def _enrich(record):
+    ctx = REQ.get()
+    rec = dict(record)
+    kind = rec.get("event") or rec.get("kind") or rec.get("type") or ""
+    action, cat, svc, outcome = ACTIONS.get(kind, (kind.lower(), "system", "layer7_audit", "success"))
+    if kind == "erasure" and rec.get("status") != "ERASED_VERIFIED":
+        outcome = "failure"
+    if "outcome" in rec:                                                              # the gateway's own field: keep it, but never let it shadow the audit outcome
+        rec["gateway_outcome"] = rec.pop("outcome")
+    u = USERS.get(ctx["user"]) if ctx else None
+    rec.setdefault("actor", {"type": u["type"], "id": ctx["user"], "name": u["name"], "role": u["role"]} if u else {"type": "service", "id": "seed-loader", "name": "Seed loader", "role": "system"})
+    rec.setdefault("schema", "audit.v2")
+    rec.setdefault("action", action)
+    rec.setdefault("category", cat)
+    rec.setdefault("service", svc)
+    rec.setdefault("outcome", outcome)
+    rec.setdefault("env", "demo")
+    rec.setdefault("span_id", secrets.token_hex(8))
+    if ctx:
+        rec.setdefault("source", {"ip": ctx.get("ip", ""), "user_agent": ctx.get("ua", ""), "session_id": ctx.get("session", ""), "channel": "web"})      # .get: an erasure run outside an HTTP request has a partial context (1 Dec audit: KeyError 'ip' stopped the audit write)
+        rec.setdefault("trace_id", ctx.get("trace_id") or secrets.token_hex(16))
+    rec["ts_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return rec
 
 
 def cur_user():
@@ -286,6 +512,8 @@ SEED_PROFILES = [
 
 def seed_workspace():
     ws = WS["ws"]
+    if ws.cases is not None and ws.borrowers:                                      # PostgreSQL mode with cases already in the database: those are the cases (no new sample cases on every restart)
+        return
     for (name, turns), prof in zip(SEEDS, SEED_PROFILES):
         s = ws.add(name, prof)
         for who, text in turns:
@@ -313,6 +541,7 @@ async def lifespan(app):
 
 app = FastAPI(title="TE-03 demo console", lifespan=lifespan)
 app.add_middleware(CaseMiddleware)
+app.add_middleware(AccessGuard)                                                  # added last = outermost: it runs before everything else
 
 
 # ---------------------------------------------------------------- helpers
@@ -333,14 +562,19 @@ def _slim_event(r):
     return out
 
 
+def _vals(row):
+    """A database row as a tuple of VALUES: SQLite rows iterate over values, PostgreSQL (dict) rows over column names."""
+    return tuple(row.values()) if isinstance(row, dict) else tuple(row)
+
+
 def vault_rows(S_):
     """What the DATABASE holds for this borrower: ciphertext, never plaintext. (read straight from the vault tables)"""
     db = S_.vault.svc.ctx.db
     with db.transaction() as tx:
         cur = tx.execute("SELECT m.token, m.pii_type, r.ciphertext, r.nonce, r.key_id, r.purpose_id, r.status, r.created_at "
                          "FROM token_mappings m JOIN vault_records r ON r.vault_id = m.vault_id WHERE m.borrower_id = ? ORDER BY m.created_at, m.seq", (S_.B,))
-        rows = [tuple(r) for r in cur.fetchall()]
-        k = tx.execute("SELECT key_id, kek_version, dek_version, key_status, usage_count FROM borrower_keys WHERE borrower_id = ?", (S_.B,)).fetchall()
+        rows = [_vals(r) for r in cur.fetchall()]
+        k = [_vals(r) for r in tx.execute("SELECT key_id, kek_version, dek_version, key_status, usage_count FROM borrower_keys WHERE borrower_id = ?", (S_.B,)).fetchall()]
     return ([{"token": r[0], "label": r[1], "ciphertext": bytes(r[2]).hex(), "nonce": bytes(r[3]).hex(), "key_id": r[4][:10], "purpose": r[5],
               "status": r[6], "created": r[7]} for r in rows],
             [{"key_id": x[0][:10], "kek_version": x[1], "dek_version": x[2], "status": x[3], "uses": x[4]} for x in k])
@@ -352,12 +586,12 @@ def store_snapshot(S_):
     known_ids = {i for ids in known.values() for i in ids}
     planted_ids = {x.rsplit(":", 1)[-1] for x in S_.planted_items}
     out = []
-    for a in StoreCatalog(S_.root).all():
+    for a in S_.ws.catalog_cls(S_.root).all():
         ids = [i for i, _, _ in a.records()]
         mine = [i for i in ids if i in known_ids or i in planted_ids]
         if not a.registered and not mine:
             continue
-        rel = os.path.relpath(a.path, ROOT) if getattr(a, "path", None) else a.name
+        rel = a.path if str(getattr(a, "path", "")).startswith("postgres:") else os.path.relpath(a.path, ROOT) if getattr(a, "path", None) else a.name
         out.append({"store": a.name, "path": rel, "registered_store": bool(a.registered), "count": len(mine),
                     "records": [{"id": i, "in_registry": i in known_ids} for i in mine[:300]],
                     "unregistered_records": sum(1 for i in mine if i not in known_ids)})
@@ -389,6 +623,10 @@ def raw_scan(S_, needles):
                 txt = open(os.path.join(dp, f), encoding="utf-8", errors="ignore").read()
                 for n in needles:
                     hits[n] += txt.count(n)
+    if S_.ws.pg is not None:                                            # PostgreSQL mode: the masked logs are rows, not a file: scan their text too (otherwise this check would not look at them)
+        txt = "\n".join(t for _, t, _ in S_.ws.logs.records())
+        for n in needles:
+            hits[n] += txt.count(n)
     return sum(hits.values())
 
 
@@ -397,8 +635,8 @@ def raw_scan(S_, needles):
 def status():
     s = sess()
     return {"session": s.sid, "vault": s.vault_kind, "detector": "rules + spoken engine + Chitragupta (XLM-R, int8 ONNX)", "llm_live": LLM["live"], "llm_model": BEDROCK_MODEL,
-            "stores": "MOCK (JSONL files; real layout not provided)", "turns": s.n, "chain_len": len(_records(s)), "planted": s.planted, "erased": s.erased,
-            "borrower_name": s.name, "conversation": s.CID, "borrower": s.B, "borrower_hash": s.audit.hash_borrower(s.B)[:16], "case": s.case, "cases": len(WS["ws"].borrowers), "user": {"id": cur_user()[0], **(cur_user()[1] or {})}, "users": [{"id": k, **v} for k, v in USERS.items() if v["type"] == "user"]}
+            "stores": ("PostgreSQL (masked logs, vectors, eval sets, call records, audit chain, lineage, consents); only the unregistered crash-dump folder is files" if s.ws.pg is not None else "MOCK (JSONL files; real layout not provided)"), "turns": s.n, "chain_len": len(_records(s)), "planted": s.planted, "erased": s.erased,
+            "borrower_name": s.name or ("Borrower " + s.initials if s.initials else "Borrower"), "conversation": s.CID, "borrower": s.B, "borrower_hash": s.audit.hash_borrower(s.B)[:16], "case": s.case, "cases": len(WS["ws"].borrowers), "user": {"id": cur_user()[0], **(cur_user()[1] or {})}, "users": [{"id": k, **v} for k, v in USERS.items() if v["type"] == "user"]}
 
 
 @app.get("/api/content")
@@ -429,7 +667,7 @@ def case_summary(s):
     return {"sid": s.sid, "case": s.case, "hash": s.audit.hash_borrower(s.B)[:16], "messages": s.n, "state": "ERASED" if s.erased else "ACTIVE",
             "last_ts": last["ts"] if last else None, "preview": (ok[-1]["l3"].get("llm_saw") if ok and not s.erased else None), "planted": s.planted,
             "key_present": s.vault.has_key(s.B), "values": len(s.vault.entries_for_borrower(s.B)), "conversation": s.CID, "borrower": s.B,
-            "profile": s.profile, "initials": "".join(w[0] for w in s.name.split()[:2]).upper()}
+            "profile": s.profile, "initials": s.initials}
 
 
 @app.get("/api/cases")
@@ -563,6 +801,7 @@ def _message(s, m):
                 s.reg.register(s.B, ref("emb", cid_), parent=ref("chunk", cid_), relation="embedding_of", conversation_id=s.CID)
                 l5["added"].append(ref("emb", cid_))
                 s.chunks.append(cid_)
+            s.ws.persist_lineage()
             recs = _records(s)
             new_events = [_slim_event(r) for r in recs[before:]]
 
@@ -591,6 +830,7 @@ def _message(s, m):
                 "l1": l1, "l2": l2, "l3": l3, "l4": l4, "l5": l5, "l7": {"events": new_events, "chain_len": len(recs), "head": recs[-1]["hash"][:16] if recs else None},
                 "demo_note": "the raw text is returned only so the console can draw highlights; the production gateway never returns it"}
         s.history.append(res)
+        s.ws.save_case(s)
         return res
 
 
@@ -651,14 +891,23 @@ def consent_try(b: TryWrite):
         adapter = s.adapters.get(b.store) or JsonlStore(os.path.join(s.root, f"{b.store}.jsonl"), b.store, "other")
         masked = (s.turns[-1]["masked"] if s.turns else "Please call back about <LOAN_1>.")
         rid = f"try-{uuid.uuid4().hex[:6]}"
-        rec = {"id": rid, "conversation_id": s.CID, "text": masked, "consent": new_tag(b.purpose, consent_id=b.consent_id or None, explicit=b.explicit, borrower_id=s.B)}
+        consent_id = b.consent_id or None
+        if s.ws.consent_registry is not None and consent_id == "CN-DEMO-1":
+            consent_id = f"CN-DEMO-1:{s.case}"                                      # the demo's canned consent is ONE ID PER CASE: a consent id belongs to one borrower and cannot be moved to another (1 Dec audit)
+        rec = {"id": rid, "conversation_id": s.CID, "text": masked, "consent": new_tag(b.purpose, consent_id=consent_id, explicit=b.explicit, borrower_id=s.B)}
         if b.store == "vector_store":
             rec["embedding"] = [round(float(x), 4) for x in embed(masked)]
-        ok = guarded_write(b.store, rec, adapter, s.audit)
+        if s.ws.consent_registry is not None and b.consent_id == "CN-DEMO-1":
+            try:                                                                  # PostgreSQL mode: the demo has no consent-management screen, so its canned consent is granted to the current case (renewed if it is already theirs); any OTHER id typed here is checked against l4_consents and refused
+                s.ws.consent_registry.grant(consent_id, s.B, [b.purpose])
+            except ValueError:                                                    # withdrawn or not valid: the registry then answers 'no' and the write is refused, which is the right outcome
+                pass
+        ok = guarded_write(b.store, rec, adapter, s.audit, s.ws.consent_registry)
         last = _records(s)[-1]
         if ok and b.store in s.adapters:
             kind_store = b.store
-            r = s.reg.register_write(s.B, kind_store, rid, masked_text=masked, conversation_id=s.CID, purpose=b.purpose, consent_id=b.consent_id or None)
+            r = s.reg.register_write(s.B, kind_store, rid, masked_text=masked, conversation_id=s.CID, purpose=b.purpose, consent_id=consent_id)
+            s.ws.persist_lineage()
         else:
             r = None
         if not ok:
@@ -701,6 +950,7 @@ def plant():
         s.reg.save(s.reg_path())
         s.planted = True
         s.planted_items = [f"vector_store:vec-derived-summary-{s.case}", f"logs:log-debug-retry-{s.case}", f"unmapped:debug_dump/app_debug_{s.case}.jsonl:dbg-{s.case}"]
+        s.ws.save_case(s)
         return {"planted": [{"store": "vector_store", "id": f"vec-derived-summary-{s.case}", "what": "derived summary chunk (not in the registry)"},
                             {"store": "logs", "id": f"log-debug-retry-{s.case}", "what": "application debug log holding RAW values"},
                             {"store": "unmapped:debug_dump/app_debug.jsonl", "id": "dbg-0", "what": "crash dump in a folder nobody registered"}],
@@ -713,6 +963,20 @@ def req_summary(r):
     return {"request_id": r["request_id"], "case": r["case"], "sid": r["sid"], "type": r["type"], "state": r["state"], "reason": r["reason"], "created": r["created"], "updated": r["updated"],
             "initiator": r["initiator"], "history": r["history"], "status": res["status"] if res else None, "clean": res["clean"] if res else None, "secs": res["secs"] if res else None,
             "found": sum(res["stores_before"].values()) if res else None, "audit_seq": res["audit_seq"] if res else None, "ts": r["created"], "borrower_hash": r["borrower_hash"]}
+
+
+@app.get("/api/erasure/discover")
+def erasure_discover():
+    """A READ-ONLY dry run of the erasure agent's Discover step for the selected borrower: where every copy of their data is, and how it was found. Deletes nothing; ids and evidence kinds only
+    (matching of the borrower's values happens inside the vault). Feeds the console's step-by-step walkthrough."""
+    s = sess()
+    with LOCK:
+        if s.erased:
+            raise HTTPException(409, "this borrower has already been erased")
+        run, _ = make_discovery(s.root, s.vault, s.reg, s.ws.catalog_cls)
+        hits, methods, new_stores, seen = run(s.B)
+        convs = sorted(set(s.reg.conversations_of(s.B)) | {e["conversation_id"] for e in s.vault.entries_for_borrower(s.B)})
+        return {"stores": seen, "conversations": convs, "hits": hits, "methods": methods, "new_stores": new_stores}
 
 
 @app.get("/api/erasure")
@@ -783,6 +1047,7 @@ def privacy_create(b: NewReq):
              "initiator": _actor(), "history": [], "result": None, "borrower_hash": s.audit.hash_borrower(s.B)}
         ws.privacy.append(r)
         _step(r, s, "initiated", "PRIVACY_REQUEST_INITIATED", b.note)
+        ws.save_request(r)
     return req_summary(r)
 
 
@@ -800,6 +1065,7 @@ def privacy_recommend(rid: str, b: Decision):
     with LOCK:
         _step(r, s, "recommended", "PRIVACY_REQUEST_RECOMMENDED", b.note)
         r["state"] = "RECOMMENDED"
+        WS["ws"].save_request(r)
     return req_summary(r)
 
 
@@ -815,49 +1081,69 @@ def privacy_reject(rid: str, b: Decision):
     with LOCK:
         _step(r, s, "rejected", "PRIVACY_REQUEST_REJECTED", b.note)
         r["state"] = "REJECTED"
+        WS["ws"].save_request(r)
     return req_summary(r)
 
 
 @app.post("/api/privacy/requests/{rid}/approve")
 def privacy_approve(rid: str, b: Decision):
-    """Final approval by the data protection officer. Only then does the erasure agent run."""
+    """Final approval by the data protection officer. Only then does the erasure agent run.
+    Everything that can refuse is checked UNDER THE LOCK and BEFORE anything is recorded (1 Dec audit): the state check used to sit outside it (three simultaneous approvals ran three times and
+    flipped EXECUTED back to APPROVED), and 'nothing to erase yet' was found AFTER the request was marked APPROVED (stuck for good, with an approval in the audit chain for an erasure that never ran).
+    If the erasure itself fails the request goes back to RECOMMENDED and says so in the chain, so it can be approved again (the same request id: the agent resumes the same vault job)."""
     require("dpo")
     r = _get_req(rid)
     s = WS["ws"].borrowers[r["sid"]]
-    if r["state"] != "RECOMMENDED":
-        raise HTTPException(409, f"request is {r['state']}, it must be RECOMMENDED first")
-    uid = cur_user()[0]
-    prior = {h["actor"]["id"] for h in r["history"]}
-    if uid in prior:
-        s.audit.append({"event": "MAKER_CHECKER_VIOLATION", "request_id": rid, "borrower_hash": s.audit.hash_borrower(s.B), "resource": {"type": "privacy_request", "id": rid}, "attempted": "approve"})
-        raise HTTPException(409, "maker-checker: the approver must differ from the initiator and the recommender")
     with LOCK:
+        if r["state"] != "RECOMMENDED":
+            raise HTTPException(409, f"request is {r['state']}, it must be RECOMMENDED first")
+        uid = cur_user()[0]
+        prior = {h["actor"]["id"] for h in r["history"] if h["step"] in ("initiated", "recommended")}          # (an earlier failed attempt by the approver himself does not disqualify him)
+        if uid in prior:
+            s.audit.append({"event": "MAKER_CHECKER_VIOLATION", "request_id": rid, "borrower_hash": s.audit.hash_borrower(s.B), "resource": {"type": "privacy_request", "id": rid}, "attempted": "approve"})
+            raise HTTPException(409, "maker-checker: the approver must differ from the initiator and the recommender")
+        _check_erasable(s)
         _step(r, s, "approved", "PRIVACY_REQUEST_APPROVED", b.note)
         r["state"] = "APPROVED"
-        r["result"] = _execute_erasure(s, rid)
+        try:
+            r["result"] = _execute_erasure(s, rid)
+        except Exception as e:                                                                  # noqa: BLE001 - whatever stopped it: the request must not be left APPROVED
+            r["state"] = "RECOMMENDED"
+            _step(r, s, "execution_failed", "PRIVACY_REQUEST_EXECUTION_FAILED", type(e).__name__)
+            WS["ws"].save_request(r)
+            if isinstance(e, HTTPException):
+                raise
+            raise HTTPException(500, "the erasure could not be completed; the request is back at RECOMMENDED and can be approved again") from None
         r["state"] = "EXECUTED"
         r["updated"] = time.time()
+        WS["ws"].save_request(r)
     return req_summary(r)
+
+
+def _check_erasable(s):
+    if s.erased:
+        raise HTTPException(409, "already erased")
+    if not s.n:
+        raise HTTPException(400, "nothing to erase yet")
 
 
 def _execute_erasure(s, request_id):
     with LOCK:
-        if s.erased:
-            raise HTTPException(409, "already erased")
-        if not s.n:
-            raise HTTPException(400, "nothing to erase yet")
+        _check_erasable(s)
         needles = [v for v in s.values if len(v) >= 4]
         s.reg.save(s.reg_path())
         before_stores = {x["store"]: x["count"] for x in store_snapshot(s)}
         raw_before = raw_scan(s, needles)
         vault_before = len(s.vault.entries_for_borrower(s.B))
         t0 = time.perf_counter()
-        app_ = build_agent(s.root, s.vault, s.reg, s.audit, registry_path=s.reg_path())
+        reg_, audit_, catalog_, own_login = s.ws.erasure_parts()
+        app_ = build_agent(s.root, s.vault, reg_, audit_, registry_path=s.reg_path(), catalog_cls=catalog_)
         tok = REQ.set({**(REQ.get() or {}), "user": "erasure-agent"})
         try:
             out = erase(app_, {"request_id": request_id, "borrower_id": s.B})
         finally:
             REQ.reset(tok)
+            s.ws.after_erasure(own_login)
         secs = time.perf_counter() - t0
         ok, bad, why = s.audit.verify_chain()
         s.ws.reload_stores()
@@ -872,17 +1158,27 @@ def _execute_erasure(s, request_id):
             probe_result = f"decrypt failed ({type(e).__name__})"
         s.gw.forget(s.CID)
         s.erased = True
+        for hook in list(ERASED_HOOKS):                                             # e.g. the voice bot drops the raw speech of a call still in progress
+            try:
+                hook(s)
+            except Exception:                                                       # noqa: BLE001 - a hook must never stop an erasure that has already happened
+                pass
         s.values.clear()
         s.turns.clear()
         s.history = [{"turn": h["turn"], "message_id": h["message_id"], "ts": h["ts"], "speaker": h["speaker"], "status": "erased"} for h in s.history]     # raw text must not outlive the erasure, even in this demo server
         rec = out["record"]
+        if not rec.get("audit_written", True):                                      # the agent erased but could not write its proof (Layer 6 now returns that instead of raising): do not mark the case erased
+            raise HTTPException(503, "the erasure ran but its audit record could not be written; approve again to finish it")
         s.last_erasure = rec
+        s.ws.save_case(s)                                                          # the case row keeps its ids and state; its initials and profile are wiped
         clean = raw_after == 0 and not s.vault.entries_for_borrower(s.B)
+        sig_state = signing.verify_record(rec, signing.verify_key_b64())            # the erasure record is signed by the erasure process (layer7_audit/signing.py)
         return {"request_id": rec["request_id"], "audit_seq": rec["seq"], "ts": rec["ts"], "full_hash": rec["hash"], "full_borrower_hash": rec["borrower_hash"], "status": out["status"], "trace": out["trace"], "secs": round(secs, 2), "stores_before": before_stores, "stores_after": after_stores,
                 "raw_before": raw_before, "raw_after": raw_after, "vault_before": vault_before, "vault_after": len(s.vault.entries_for_borrower(s.B)),
                 "key_present": s.vault.has_key(s.B), "probe": probe_result, "clean": clean, "record": {k: rec[k] for k in ("seq", "request_id", "status", "passes", "stores", "vault", "methods", "methods_run",
                                                                                                          "probabilistic", "unresolved_count", "unregistered_stores_with_hits", "escalate")},
-                "hash": rec["hash"][:16], "borrower_hash": rec["borrower_hash"][:16], "proof": render_proof(rec, ok, why, head=s.audit.head()),
+                "hash": rec["hash"][:16], "borrower_hash": rec["borrower_hash"][:16], "signature": sig_state,
+                "proof": render_proof(rec, ok, why, head=s.audit.head(), signature=sig_state),
                 "chain": {"ok": ok, "bad_seq": bad, "reason": why}}
 
 
@@ -899,10 +1195,12 @@ def audit_full():
         body = {k: v for k, v in r.items() if k != "hash"}
         h = hashlib.sha256((prev + _canon(body)).encode()).hexdigest()
         out.append({**r, "kind_name": r.get("event") or r.get("kind") or r.get("type") or "record",
-                    "_verify": {"hash_ok": h == r.get("hash"), "link_ok": r.get("prev_hash") == prev, "seq_ok": r.get("seq") == i}})
+                    "_verify": {"hash_ok": h == r.get("hash"), "link_ok": r.get("prev_hash") == prev, "seq_ok": r.get("seq") == i,
+                                **({"sig": signing.verify_record(r, signing.verify_key_b64())} if r.get("type") == "erasure" else {})}})
         prev = r.get("hash", prev)
     ok, bad, why = s.audit.verify_chain()
-    return {"records": out, "length": len(out), "head": s.audit.head(), "genesis": GENESIS, "chain": {"ok": ok, "bad_seq": bad, "reason": why},
+    sok, sbad, swhy = signing.verify_log(s.audit, signing.verify_key_b64())
+    return {"records": out, "length": len(out), "head": s.audit.head(), "genesis": GENESIS, "chain": {"ok": ok, "bad_seq": bad, "reason": why}, "erasure_signatures": {"ok": sok, "bad_seq": sbad, "reason": swhy},
             "algorithm": "SHA-256(prev_hash + canonical_json(record))", "borrower_hash": s.audit.hash_borrower(s.B), "session": s.sid}
 
 
@@ -911,7 +1209,7 @@ def audit_export():
     require(*AUDIT_READ)
     from fastapi.responses import Response
     ws = WS["ws"]
-    data = open(ws.audit.path, "rb").read()
+    data = ("\n".join(_audit_lines(ws.audit)) + "\n").encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
     n = data.count(b"\n")
     ok, _, _ = ws.audit.verify_chain()
@@ -980,7 +1278,7 @@ def audit_tamper():
     """Edit one number inside a COPY of the log and verify the copy. The real log is never touched."""
     s = sess()
     with LOCK:
-        lines = [l for l in open(s.audit.path, encoding="utf-8").read().splitlines() if l.strip()]
+        lines = _audit_lines(s.audit)
         if len(lines) < 3:
             raise HTTPException(400, "not enough audit records yet: send a message first")
         idx = len(lines) // 2
@@ -1028,7 +1326,9 @@ def data_list(lang: str = "", page: int = 0, size: int = 40):
 
 @app.get("/api/data/row")
 def data_row(offset: int):
-    path, _ = _corpus_rows("")
+    path, offs = _corpus_rows("")
+    if offset not in set(offs):                                        # only the start of a real row: a negative or mid-line offset used to be a 500
+        raise HTTPException(404, "no such row")
     with open(path, "rb") as f:
         f.seek(offset)
         r = json.loads(f.readline())
@@ -1083,7 +1383,7 @@ def architecture_image():
 
 
 # ---------------------------------------------------------------- console (dpdp-privacy-console.html): read-only summaries over the same real layers
-CONSOLE_HTML = os.path.join(ROOT, "dpdp-privacy-console.html")
+CONSOLE_HTML = os.environ.get("DEMO_CONSOLE_HTML") or os.path.join(ROOT, "dpdp-privacy-console.html")      # DEMO_CONSOLE_HTML: serve another copy of the console (e.g. a new design under test)
 FEED_KINDS = ("write_allowed", "write_rejected", "write_failed", "CONSENT_DENIED", "L3_BLOCKED", "LEAK_PREVENTED")
 
 
@@ -1230,6 +1530,8 @@ def workspace_app():
     return FileResponse(os.path.join(WEB, "index.html"), headers={"Cache-Control": "no-store"})
 
 
+from layer8_demo import db_showcase                                  # noqa: E402
+db_showcase.register(app, lambda: WS["ws"], require, AUDIT_READ)        # the console's Database screen: a read-only view of what PostgreSQL holds
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 

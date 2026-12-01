@@ -144,6 +144,136 @@ def test_tampering_with_a_busy_log_is_still_detected():
     ok, bad, why = a.verify_chain(); assert not ok and bad == 50
 
 
+def test_a_record_that_carries_the_chains_own_field_names_cannot_break_the_chain():
+    """1 Dec audit: a record with its own 'hash' key was hashed WITH that key and verified WITHOUT it, so the chain reported 'record_altered' at an honest record (it looked like tampering).
+    The caller's reserved names are kept under a 'caller_' prefix: the data is not lost, the chain stays valid."""
+    a = _log()
+    a.append({"event": "one"})
+    body = a.append({"event": "two", "hash": "mine", "seq": 99, "prev_hash": "x", "ts": 1})
+    a.append({"event": "three"})
+    assert a.verify_chain() == (True, None, "chain_intact")
+    assert body["caller_hash"] == "mine" and body["caller_seq"] == 99 and body["seq"] == 1 and body["hash"] != "mine"
+
+
+def test_a_torn_or_garbage_line_is_reported_by_verify_and_does_not_wedge_the_log():
+    """1 Dec audit: one torn last line (a crash mid-write) made verify_chain() RAISE instead of reporting, and every later append() raised too: the log could never be written again."""
+    a = _log()
+    a.append({"event": "one"}); a.append({"event": "two"})
+    with open(a.path, "ab") as f:
+        f.write(b'{"event":"half-writ')                                   # torn: no closing, no newline
+    ok, bad, why = a.verify_chain()
+    assert not ok and why == "unreadable_record", (ok, bad, why)
+    b = AuditLog(a.path, key=b"k" * 32)
+    rec = b.append({"event": "three"})                                    # logging continues ...
+    assert rec["prev_hash"] != "0" * 64
+    ok, bad, why = b.verify_chain()
+    assert not ok and why == "unreadable_record", "... and the damage stays visible: the log is not silently repaired"
+    lines = open(a.path, "rb").read().split(b"\n")
+    assert json.loads(lines[-2])["event"] == "three", "the new record is on its own line, not glued to the torn one"
+
+
+def test_the_audit_key_is_never_empty_or_short_and_the_key_file_is_private():
+    """1 Dec audit: an empty .audit_key file was accepted (hashes under an empty key), AUDIT_HMAC_KEY of one character was accepted, and the key file was created world-readable first."""
+    import stat
+    d = tempfile.mkdtemp(); kp = os.path.join(d, ".audit_key")
+    old = os.environ.pop("AUDIT_HMAC_KEY", None)
+    try:
+        a = AuditLog(os.path.join(d, "a.jsonl"), key_path=kp)
+        assert len(a.key) == 32 and stat.S_IMODE(os.stat(kp).st_mode) == 0o600
+        assert AuditLog(os.path.join(d, "b.jsonl"), key_path=kp).key == a.key, "the same file gives the same key"
+        open(kp, "wb").close()                                              # a truncated / empty key file
+        try:
+            AuditLog(os.path.join(d, "c.jsonl"), key_path=kp); raise AssertionError("accepted an empty key file")
+        except ValueError:
+            pass
+        os.environ["AUDIT_HMAC_KEY"] = "x"
+        try:
+            AuditLog(os.path.join(d, "d.jsonl"), key_path=kp); raise AssertionError("accepted a 1-byte key")
+        except ValueError:
+            pass
+        os.environ["AUDIT_HMAC_KEY"] = "k" * 32
+        assert AuditLog(os.path.join(d, "e.jsonl"), key_path=kp).key == b"k" * 32
+    finally:
+        os.environ.pop("AUDIT_HMAC_KEY", None)
+        if old is not None:
+            os.environ["AUDIT_HMAC_KEY"] = old
+
+
+def _rehash(path):
+    """An attacker with write access to the file rewrites it and recomputes every hash (no key is needed for the chain itself)."""
+    import hashlib
+    from .chain import GENESIS, _canon
+    lines, prev, out = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()], GENESIS, []
+    for i, r in enumerate(lines):
+        r.pop("hash", None); r["seq"], r["prev_hash"] = i, prev
+        r["hash"] = hashlib.sha256((prev + _canon(r)).encode()).hexdigest(); prev = r["hash"]; out.append(json.dumps(r, ensure_ascii=False))
+    open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+
+
+def test_a_forged_or_edited_erasure_record_is_caught_by_its_signature_not_by_the_chain():
+    """1 Dec audit: the chain is plain SHA-256, so anyone who could append (or rewrite the file and recompute the hashes) could produce an erasure proof for a borrower that was never erased and
+    `verify_chain()` said intact. Erasure records are now signed with a key only the erasure process holds (Ed25519); everybody else can only VERIFY with the public key."""
+    from .signing import Signer, verify_log, verify_record
+    sg = Signer.generate()
+    a = _log()
+    good = _rec(1); good.update(sg.sign(good)); a.append(good)
+    a.append({"type": "audit", "event": "something else"})                          # not an erasure record: ignored
+    assert verify_record(a.records()[0], sg.public_b64) == "valid" and verify_log(a, sg.public_b64) == (True, None, "erasure_records_signed")
+    forged = {"type": "erasure", "request_id": "FORGED", "borrower_hash": "x", "status": "ERASED_VERIFIED", "passes": 1, "duration_s": 0.1, "stores": [], "vault": {"entries_deleted": 0, "key_destroyed": True}, "escalate": False}
+    a.append(forged)
+    assert a.verify_chain() == (True, None, "chain_intact"), "the chain alone cannot tell: that is the point"
+    assert verify_log(a, sg.public_b64) == (False, 2, "unsigned_erasure_record")
+    # a record signed by SOMEONE ELSE's key
+    other = Signer.generate(); mine = _rec(7); mine.update(other.sign(mine)); b = _log(); b.append(mine)
+    assert verify_record(b.records()[0], sg.public_b64) == "wrong_key" and verify_log(b, sg.public_b64)[2] == "erasure_key_mismatch"
+    # rewrite a signed record (status says ERASED when it was not) and recompute the whole chain
+    c = _log(); rec = _rec(3); rec["status"] = "NOT_ERASED"; rec.update(sg.sign(rec)); c.append(rec); c.append({"type": "audit", "event": "x"})
+    lines = [json.loads(l) for l in open(c.path, encoding="utf-8")]
+    lines[0]["status"] = "ERASED_VERIFIED"; open(c.path, "w", encoding="utf-8").write("\n".join(json.dumps(l) for l in lines) + "\n"); _rehash(c.path)
+    assert c.verify_chain() == (True, None, "chain_intact"), "after a full rewrite the chain verifies again"
+    assert verify_log(c, sg.public_b64) == (False, 0, "invalid_erasure_signature"), verify_log(c, sg.public_b64)
+
+
+def test_the_proof_says_whether_the_erasure_record_is_signed():
+    from .signing import Signer, verify_record
+    sg = Signer.generate(); a = _log(); r = _rec(1); r.update(sg.sign(r)); body = a.append(r)
+    ok = render_proof(body, True, "chain_intact", signature=verify_record(body, sg.public_b64))
+    assert "signature: VALID" in ok and sg.key_id in ok
+    forged = a.append({k: v for k, v in _rec(2).items()})
+    bad = render_proof(forged, True, "chain_intact", signature=verify_record(forged, sg.public_b64))
+    assert "signature: MISSING" in bad and "DO NOT RELY" in bad
+    assert "signature" in render_proof(body, True, "chain_intact").lower() and "not checked" in render_proof(body, True, "chain_intact").lower()
+
+
+def test_signing_keys_come_from_the_environment_or_a_private_dev_file_and_a_bad_key_is_refused():
+    import base64
+    import stat
+    import warnings
+    from .signing import Signer
+    sg = Signer.generate()
+    seed = base64.b64encode(sg.seed()).decode()
+    assert Signer.load(env={"ERASURE_SIGNING_KEY": seed}).public_b64 == sg.public_b64
+    for bad in ("", "short", base64.b64encode(b"x" * 31).decode(), "!!!not base64!!!"):
+        try:
+            Signer.load(env={"ERASURE_SIGNING_KEY": bad}, key_path=os.path.join(tempfile.mkdtemp(), "k"))
+        except ValueError:
+            continue
+        if bad == "":
+            continue                                                         # an empty variable is 'not set'
+        raise AssertionError(f"accepted signing key {bad!r}")
+    d = tempfile.mkdtemp(); kp = os.path.join(d, ".erasure_signing_key")
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        k1 = Signer.load(env={}, key_path=kp)
+    assert any("DEV" in str(x.message) for x in w), "a dev key says so"
+    assert stat.S_IMODE(os.stat(kp).st_mode) == 0o600 and Signer.load(env={}, key_path=kp).public_b64 == k1.public_b64
+    open(kp, "wb").write(b"short")
+    try:
+        Signer.load(env={}, key_path=kp); raise AssertionError("accepted a damaged key file")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     n = 0
     for k, v in sorted(globals().items()):

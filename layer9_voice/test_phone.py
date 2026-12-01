@@ -143,6 +143,31 @@ def test_http_refuses_unsigned_wrong_and_tampered_requests():
     assert ok.status_code == 200 and ok.headers["content-type"].startswith("application/xml") and "<Record" in ok.text and len(mgr.calls) == 1
 
 
+def test_a_non_ascii_signature_is_refused_not_a_server_error():
+    """1 Dec audit: hmac.compare_digest(str, str) raises TypeError for a non-ASCII header value, so a garbage X-Twilio-Signature was a 500 instead of a 403."""
+    from fastapi.testclient import TestClient
+    srv, mgr, chat, line, stt, tts, tw = phone()
+    assert line.valid("https://example.com/x", [("A", "b")], "sïgnature-é-日本") is False
+    mount(srv, mgr, line)
+    c = TestClient(srv.app, raise_server_exceptions=False)
+    r = c.post("/voice/phone/incoming", content=urlencode(incoming()), headers={"content-type": "application/x-www-form-urlencoded", "x-twilio-signature": "sïgnature-é".encode("utf-8")})          # raw bytes on the wire
+    assert r.status_code == 403, r.status_code
+
+
+def test_an_unsigned_oversized_webhook_body_is_refused_before_it_is_read():
+    """1 Dec audit: verified() buffered the whole body BEFORE checking the signature, so an unauthenticated caller could make the server hold any amount of memory."""
+    from fastapi.testclient import TestClient
+    srv, mgr, chat, line, stt, tts, tw = phone()
+    mount(srv, mgr, line)
+    c = TestClient(srv.app, raise_server_exceptions=False)
+    big = "CallSid=" + "A" * 3_000_000
+    r = c.post("/voice/phone/incoming", content=big, headers={"content-type": "application/x-www-form-urlencoded"})
+    assert r.status_code == 413, r.status_code
+    chunks = (b"CallSid=" + b"A" * 70_000 for _ in range(3))
+    r = c.post("/voice/phone/incoming", content=chunks, headers={"content-type": "application/x-www-form-urlencoded"})            # no Content-Length: counted while reading
+    assert r.status_code == 413, r.status_code
+
+
 # ------------------------------------------------------------------ the call
 def test_unarmed_call_is_turned_away_and_nothing_starts():
     srv, mgr, chat, line, stt, tts, tw = phone()
@@ -222,8 +247,8 @@ def test_a_speech_to_text_failure_asks_again_and_does_not_crash():
     assert "<Record" in out and not chat.seen and len(tw.calls("DELETE")) == 1
 
 
-def test_goodbye_hangs_up_and_the_disposition_is_produced():
-    srv, mgr, chat, line, stt, tts, tw = phone(transcript="I will pay Rs 4,200 by the 7th")
+def test_the_phone_hangs_up_only_when_the_caller_ends_it_and_the_disposition_is_produced():
+    srv, mgr, chat, line, stt, tts, tw = phone(transcript="I will pay Rs 4,200 by the 7th, ok thanks bye")
     line.arm("t-1")
     line.incoming(incoming())
     cid = line.sessions[CALL]
@@ -232,6 +257,16 @@ def test_goodbye_hangs_up_and_the_disposition_is_produced():
     line.join()
     call = mgr.get(cid)
     assert call.status == "ended" and call.disposition == GOOD and call.raw_turns == [], (call.status, call.disposition_error)
+
+
+def test_a_promise_alone_does_not_hang_up_even_if_the_model_said_goodbye():
+    srv, mgr, chat, line, stt, tts, tw = phone(transcript="I will pay Rs 4,200 by the 7th")        # the scripted model answers with 'Goodbye.' here
+    line.arm("t-1")
+    line.incoming(incoming())
+    cid = line.sessions[CALL]
+    out = line.turn(answer())
+    assert "<Record" in out and "<Hangup/>" not in out, out                                          # the call goes on
+    assert mgr.get(cid).status == "active" and not any("Goodbye" in t for t in tts.said), tts.said    # and the early goodbye was never spoken
 
 
 def test_caller_hanging_up_gives_one_disposition_even_if_the_status_callback_also_arrives():

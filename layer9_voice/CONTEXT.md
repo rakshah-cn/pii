@@ -99,3 +99,7 @@ Anything on a real phone; real (noisy, 8 kHz, accented) audio; multi-turn behavi
 - Masking protects what the LLM, logs and stores receive. The speech vendor (and Twilio, if used) hears RAW audio: say so; in production the ASR would run inside the customer's boundary.
 - Layer 1 scores are on synthetic data from one generator.
 - Real AWS KMS verified once (8/8); least-privilege, throttling, failover unverified. Erasure stores are mock.
+
+
+## 9. Update (20 Nov, later): conversations that go on
+User's most important correction: the conversation must continue until the CUSTOMER stops or is silent for over a minute; one answer + disposition is wrong. Done: open-ended bot rules, customer-decides-the-end detection (+ removal of premature model goodbyes), 30 s nudge / 60 s close with NO_RESPONSE, whole-conversation disposition judging the final position, idle clock in the console Voice and Chat tabs, server reaper. MEASURED in a real browser (shortened 5 s / 10 s clock) and with six scripted customers (12/12 correct over two runs). See layer9_voice/README.md ("Conversations that go on"). Open: the standalone /voice pages lack the idle clock; Layer 1/3 over-masks ordinary English (see README); the Marathi closing uses the Hindi word; the reaper grace period means an abandoned conversation closes after ~90 s.

@@ -70,7 +70,7 @@ def test_known_for_uses_per_borrower_map_not_a_scan():
     per_ms = (time.perf_counter() - t) / 200 * 1000
     print(f"   known_for with 20k unrelated refs: {per_ms:.4f} ms")
     assert k["log"] == ["L1"] and per_ms < 1.0
-    assert r.known_for("nobody") == {k_: [] for k_ in ("log", "chunk", "emb", "eval", "vault")}
+    assert r.known_for("nobody") == {k_: [] for k_ in ("log", "chunk", "emb", "eval", "call", "vault")}
 
 
 def _all_ids(r):
@@ -227,6 +227,22 @@ def test_concurrent_registration_is_safe():
     ts = [threading.Thread(target=work, args=(f"T{i}",)) for i in range(8)]
     [t.start() for t in ts]; [t.join() for t in ts]
     assert sum(len(v) for v in r.borrower_refs.values()) == 4000 and len(r.refs_for_token("<PHONE_1>")) == 4000
+
+
+def test_a_conversation_belongs_to_one_borrower_and_ids_must_be_real():
+    """1 Dec audit: add_conversation() silently re-owned a conversation id that another borrower already held, and accepted an empty id (which 'matches' every record in a text search):
+    erasing one borrower could then delete or keep the wrong data. A ref owned by another borrower already raised; a conversation now does too."""
+    r = LineageRegistry()
+    r.add_borrower("A"); r.add_borrower("B")
+    r.add_conversation("A", "call-1")
+    r.add_conversation("A", "call-1")                                   # the same borrower again: fine (idempotent)
+    for borrower, bad in (("B", "call-1"), ("A", ""), ("A", "   "), ("A", None), ("A", 7), ("A", "has space"), ("A", "x" * 200)):
+        try:
+            r.add_conversation(borrower, bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r} for {borrower}")
+    assert r.conv_owner["call-1"] == "A" and "call-1" not in r.conversations["B"]
 
 
 if __name__ == "__main__":

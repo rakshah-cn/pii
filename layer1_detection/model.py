@@ -8,6 +8,7 @@ import sys
 
 CACHE = "data/cache_chitragupta.json"
 _ORG = re.compile(r"\b(capital|finance|finserv|financial|bank|ltd|limited|pvt|housing|credit)\b", re.I)
+_ORG_NEXT = re.compile(r"[ \t]{0,2}(?:capital|finance|finserv|financial|bank|ltd|limited|pvt|housing|credit)\b", re.I)         # a company word DIRECTLY after the span ('Sunrise' + ' Capital')
 
 
 class OrtShim:
@@ -42,14 +43,15 @@ class ModelDetector:
         if self.m is None:
             sys.path.insert(0, self.path)
             from chitragupta import Chitragupta
-            self.m = Chitragupta(self.path, device="cpu")
-            if self.backend == "onnx_int8":
-                self.m.model = OrtShim(os.path.join(os.path.dirname(self.path.rstrip("/")), "chitragupta_onnx",
-                                                    "model_int8.onnx"), self.m.model.config)
+            m = Chitragupta(self.path, device="cpu")
+            if self.backend == "onnx_int8":                  # `self.m` is assigned only once the int8 session exists: before (1 Dec audit) a missing file raised on the first call and the SECOND call
+                m.model = OrtShim(os.path.join(os.path.dirname(self.path.rstrip("/")), "chitragupta_onnx",       # silently ran on the 150x slower torch model
+                                               "model_int8.onnx"), m.model.config)
+            self.m = m
 
     @staticmethod
     def _key(t):
-        return hashlib.md5(t.encode()).hexdigest()
+        return hashlib.md5(t.encode("utf-8", "surrogatepass")).hexdigest()           # a lone surrogate in a message must not crash the cache key
 
     def detect_texts(self, texts, bs=16, contexts=None):
         """Spans per text, offsets relative to that text.
@@ -101,8 +103,9 @@ def _inside_text(spans, shift):
 
 
 def suppress_orgs(text, spans):
-    """Drop PERSON spans that are really a company name ('Sunrise Capital')."""
-    return [s for s in spans if not (s["label"] == "PERSON" and _ORG.search(text[s["start"]:s["end"] + 12]))]
+    """Drop PERSON spans that are really a company name ('Sunrise Capital'): a company word inside the span or directly after it. (1 Dec audit: it used to look at the 12 characters AFTER the span for
+    one, so 'My name is Ramesh and my bank account is closed' lost the name.)"""
+    return [s for s in spans if not (s["label"] == "PERSON" and (_ORG.search(text[s["start"]:s["end"]]) or _ORG_NEXT.match(text, s["end"])))]
 
 
 # ---- chatter suppression: the name model tags greetings / politeness words in Indian scripts as PERSON ----
@@ -119,6 +122,10 @@ haudu illa sari heli nimma matte subhodaya dhanyavada
 வணக்கம் நன்றி ஆமா இல்லை சரி சொல்லுங்க சார் மேடம் மன்னிக்கவும் ஹலோ கொஞ்சம்
 vanakkam nandri aama illa sari sollunga konjam kandippa sir madam
 """.split()}
+
+
+NAME_LIKE = {w.casefold() for w in "संध्या प्रभात शुभ ಶುಭ".split()}           # Sandhya / Prabhat / Shubh / Shubha: greetings AND given names ('शुभ प्रभात' = good morning, 'संध्या' = a woman's name)
+HONORIFICS = {w.casefold() for w in "जी ji sir madam mam maam सर मैडम मेम ಸರ್ ಮೇಡಂ சார் மேடம்".split()}
 
 
 def _wordchar(c):
@@ -140,7 +147,9 @@ def suppress_chatter(text, spans):
         words = [w.strip(".,;:!?\"'()").casefold() for w in text[a:b].split()]
         words = [w for w in words if len(w) > 1]
         if words and all(w in CHATTER for w in words):
-            continue
+            ambiguous = [w for w in words if w in NAME_LIKE]
+            if not (len(ambiguous) == 1 and all(w in HONORIFICS for w in words if w not in NAME_LIKE)):       # one such word alone, or with only an honorific ('संध्या जी'), is a name
+                continue
         out.append(dict(s, start=a, end=b))
     return out
 

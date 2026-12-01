@@ -1,5 +1,4 @@
 """Shared conversation context (encrypted, expiring, erasable) - what lets several gateway processes serve one conversation."""
-import os
 
 from layer2_vault.config.settings import RetentionPolicy, ServiceIdentity
 from layer2_vault.core.errors import ValidationFailed, VaultDenied
@@ -50,6 +49,22 @@ def test_a_context_expires_by_itself_and_the_retention_job_purges_it():
     clk.t += 2; assert c.load("B1", "C1", CTX) is None, "expired: denied on read, whether or not cleanup ran"
     assert len(q(v, "SELECT 1 FROM vault_context")) == 1
     r = v.retention.cleanup_expired_records(who(s, "tok-retention-0000000000000")); assert r["contexts_purged"] == 1 and q(v, "SELECT 1 FROM vault_context") == []
+
+
+def test_a_write_can_ask_for_a_shorter_life_but_never_a_longer_one_than_the_retention_policy():
+    clk = Clock(); s, v = make(clock=clk, retention=RetentionPolicy(context_ttl_seconds=600)); c = v.context
+    c.save("B1", "C1", STATE, CTX, ttl_seconds=300)
+    clk.t += 299; assert c.load("B1", "C1", CTX) is not None
+    clk.t += 2; assert c.load("B1", "C1", CTX) is None, "300 s asked for, 300 s given (policy ceiling is 600)"
+    c.save("B1", "C2", STATE, CTX, ttl_seconds=100000)
+    clk.t += 599; assert c.load("B1", "C2", CTX) is not None
+    clk.t += 2; assert c.load("B1", "C2", CTX) is None, "asking for more than the policy allows gets the policy's value"
+    c.save("B1", "C3", STATE, CTX); clk.t += 599; assert c.load("B1", "C3", CTX) is not None, "no ttl asked for: the policy's value, as before"
+    for bad in (0, -5, True, "300", None.__class__):
+        expect(ValidationFailed, lambda b=bad: c.save("B1", "C4", STATE, CTX, ttl_seconds=b), "invalid_request")
+    assert c.load("B1", "C4", CTX) is None, "a refused write stored nothing"
+    c.save("B1", "C5", STATE, CTX, ttl_seconds=300); clk.t += 200; c.save("B1", "C5", STATE, CTX, ttl_seconds=300)
+    clk.t += 250; assert c.load("B1", "C5", CTX) is not None, "every write restarts the clock (idle expiry, not absolute)"
 
 
 def test_erasure_deletes_the_context_in_both_scopes():

@@ -22,7 +22,3 @@ def embed(text):
         v[int.from_bytes(h[:4], "big") % DIM] += 1.0 if h[4] & 1 else -1.0
     n = float(np.linalg.norm(v))
     return v / n if n else v
-
-
-def cosine(a, b):
-    return float(np.dot(a, b))

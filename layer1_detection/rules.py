@@ -9,9 +9,12 @@ import re
 import unicodedata
 
 # things that look like numbers but are NOT PII
+# An amount is comma-grouped ('4,200', '12,34,567') or has at most 8 digits, and 'rs' / 'inr' must be a WORD. Before (1 Dec audit) 'rs' had no boundary ('numbers', 'orders', 'hrs' ended in it) and
+# ANY digit run followed by Rs / rupees counted as an amount, so 'loan 1234567890 Rs 5000' or 'orders 123456789012' left a 10-12 digit identifier unmasked.
+_AMT = r"(?:\d{1,3}(?:,\d{2,3})+|\d{1,8})(?:\.\d+)?(?!\d)"
 _EXCL = [
-    re.compile(r"(?:₹|rs\.?|inr)\s?\d[\d,]*(?:\.\d+)?", re.I),
-    re.compile(r"\b\d[\d,]*(?:\.\d+)?\s*(?:rupees?|rs\b\.?|inr)", re.I),
+    re.compile(rf"(?:₹|\brs\.?|\binr\b)\s?{_AMT}", re.I),
+    re.compile(rf"(?<!\d[ \-])\b{_AMT}\s*(?:rupees?\b|\brs\b\.?|\binr\b)", re.I),          # (a last group of a longer spaced number, '2345 6789 0124 Rs 500', is not an amount)
     re.compile(r"\b\d{1,2}(?:st|nd|rd|th)\b", re.I),
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b"),                      # clock times
 ]
@@ -23,9 +26,11 @@ _GSTIN = re.compile(r"(?<![A-Za-z0-9])\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z](?
 _VOTER = re.compile(r"(?<![A-Za-z0-9])[A-Z]{3}\d{7}(?![A-Za-z0-9])")
 _PASSPORT = re.compile(r"(?<![A-Za-z0-9])[A-PR-WY][1-9]\d{6}(?![A-Za-z0-9])")
 _DL = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}[ -]?\d{2}[ -]?(?:19|20)\d{2}\d{7}(?![A-Za-z0-9])")
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_EMAIL = re.compile(r"[\w.+\-'’\u0900-\u0DFF]+@[\w-]+(?:\.[\w-]+)+")           # local part: also Indic letters AND vowel signs (\w misses those) and an apostrophe (o'brien@...)
 _UPI = re.compile(r"(?<![\w.+-])[A-Za-z0-9._-]{2,}@[A-Za-z]{2,}(?![\w.-]*\.[A-Za-z])")
-_MASKED = re.compile(r"(?<![A-Za-z0-9])(?:[Xx*•]{2,}[ \-]?){1,4}\d{2,6}(?!\d)|(?<![A-Za-z0-9])\d{2,6}[ \-]?(?:[Xx*•]{3,}[ \-]?)+")
+# Possessive quantifiers ({n,}+, ?+, ++, {1,4}+): the nested repeats were O(n^4) on a run of x / X / * / • (250 x's took 2.5 s, a 4000-character message would have run for hours and pinned a
+# detector thread: 1 Dec audit). Same matches as the old pattern (checked on 60,000 random strings); 4000 characters now take about 5 ms.
+_MASKED = re.compile(r"(?<![A-Za-z0-9])(?:[Xx*•]{2,}+[ \-]?+){1,4}+\d{2,6}(?!\d)|(?<![A-Za-z0-9])\d{2,6}[ \-]?(?:[Xx*•]{3,}+[ \-]?+)++")
 _ID_SHAPE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{1,14}(?:[/_\-.][A-Za-z0-9]{1,14}){0,5}(?![A-Za-z0-9])")
 _MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 _YEAR = r"(?:19[3-9]\d|200[0-8])"                                       # adults only: due dates are 2025/26

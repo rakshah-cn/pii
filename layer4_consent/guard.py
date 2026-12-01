@@ -17,6 +17,9 @@ Rules:
   * an adapter failure is `write_failed`; an audit-sink failure never crashes the conversation (counted in AUDIT_FAILURES)
 """
 import hashlib
+import re
+
+from shared.constants import PURPOSES
 
 from .policy import ALIASES, decide, requires_explicit_consent
 from .schema import ConsentTag
@@ -41,9 +44,48 @@ def _borrower_hash(audit_logger, borrower_id):
     return hashlib.sha256(str(borrower_id).encode()).hexdigest()[:16]    # fallback: unkeyed (guessable for small id spaces)
 
 
+_ID_OK = re.compile(r"[A-Za-z0-9_.:\-]{1,128}")
+_NAME_OK = re.compile(r"[a-z_]{1,48}")
+_WITH_PURPOSE = ("purpose_not_allowed", "explicit_consent_required")           # reasons policy.decide() builds as '<code>:<purpose>-><store>'
+
+
+def _safe_id(v):
+    return v if isinstance(v, str) and _ID_OK.fullmatch(v) else "invalid"
+
+
+def _safe_purpose(p):
+    return p if p == "unknown" or (isinstance(p, str) and (p in PURPOSES or p in ALIASES)) else "invalid"
+
+
+def _safe_event(ev):
+    """The audit chain is evidence and must hold no personal data: a caller-supplied purpose, store, record id or reason (which embeds the purpose) is written only if it has the shape of an
+    identifier / a known purpose, otherwise as 'invalid'. (1 Dec audit: 'Ramesh Kumar 9845012345' used as a purpose went into the chain verbatim.)"""
+    ev = dict(ev)
+    store = ev.get("store")
+    ev["store"] = store if isinstance(store, str) and _NAME_OK.fullmatch(store) else "invalid"
+    ev["purpose"] = _safe_purpose(ev.get("purpose"))
+    if "record_id" in ev:
+        ev["record_id"] = _safe_id(ev["record_id"])
+    if "consent_id" in ev and ev["consent_id"] is not None:
+        ev["consent_id"] = _safe_id(ev["consent_id"])
+    if "reason" in ev:
+        r = str(ev["reason"])
+        code = r.split(":", 1)[0]
+        if code in _WITH_PURPOSE:
+            ev["reason"] = f"{code}:{ev['purpose']}->{ev['store']}"
+        elif _NAME_OK.fullmatch(r):
+            ev["reason"] = r
+        elif code == "unknown_store":
+            ev["reason"] = f"unknown_store:{ev['store']}"
+        else:
+            ev["reason"] = "invalid"
+    return ev
+
+
 def _emit(audit_logger, event):
     global AUDIT_FAILURES
     try:
+        event = _safe_event(event)
         fn = getattr(audit_logger, "emit", None) or getattr(audit_logger, "append")
         fn(event)
     except Exception:

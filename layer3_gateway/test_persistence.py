@@ -7,7 +7,7 @@ import tempfile
 import traceback
 import warnings
 
-from layer3_gateway.test_gateway_spec import PhoneRegex, Stub, LeakyVault, T, mk, no_raw, sp
+from layer3_gateway.test_gateway_spec import PhoneRegex, Stub, LeakyVault, mk, sp
 from layer3_gateway.persist import LogPersistence
 from layer3_gateway.vault_client import VaultClient
 from layer4_consent.guard import AUDIT_FAILURES
@@ -100,7 +100,10 @@ def test_the_whole_chain_gateway_then_layer_4_then_layer_5_then_the_real_layer_6
     assert [r["conversation_id"] for r in left] == ["c3", "c3"], "b1's three log records are gone, b2's two are untouched"
     assert v.entries_for_borrower("b1") == [] and not v.has_key("b1") and v.entries_for_borrower("b2") and v.has_key("b2")
     assert audit.verify_chain()[0], "Layer 4's write events and Layer 6's erasure record share one intact hash chain"
-    after = say(gw, "c1", "b1", "77777 88888"); assert after["status"] == "blocked" and "11111" not in json.dumps(gw.history) and "c1" not in gw.history, "and the gateway forgot b1 (step-5 flush)"
+    from layer3_gateway import memcheck
+    assert memcheck.find(gw, ["11111", "22222", "99999", "33333"]) == [] and v.load_context("c1", "b1") is None, "the real Layer 6 erasure left nothing in the gateway process or the vault context: at once"
+    after = say(gw, "c1", "b1", "77777 88888"); assert after["status"] == "blocked" and memcheck.find(gw, ["77777", "88888"]) == [], "and a later message for b1 is refused and remembered nowhere"
+    assert v.load_context("c3", "b2") is not None, "b2's context is untouched"
 
 
 if __name__ == "__main__":

@@ -5,9 +5,24 @@
 cd "$(dirname "$0")" || exit 1
 PY=.venv/bin/python
 [ -x "$PY" ] || { echo "The project environment .venv is missing. Create it first (see README)."; exit 1; }
-OPEN=1; [ "$1" = "--no-browser" ] && OPEN=0; [ -n "$RUN_DEMO_NO_BROWSER" ] && OPEN=0
+OPEN=1; PG=0
+for a in "$@"; do case "$a" in --no-browser) OPEN=0 ;; --postgres) PG=1 ;; esac; done
+[ -n "$RUN_DEMO_NO_BROWSER" ] && OPEN=0
 
 $PY -m layer9_voice.doctor --quiet || { echo; echo "Fix the items marked FAIL above, then run ./run_demo.sh again."; exit 1; }
+
+# --postgres (or COMPLIANCE_DB_URL already set): the vault, the audit chain, lineage, consents and the masked logs live in PostgreSQL instead of temp files.
+#   ./run_demo.sh --postgres      uses the local server over its unix socket, database $DEMO_PG_DB (default te03_vault_test), schemas demo_vault / demo_compliance / demo_masked.
+#   Set VAULT_DB_URL and COMPLIANCE_DB_URL yourself to point somewhere else (shared/compliance_db/README.md).
+if [ "$PG" = "1" ]; then
+  BASE="postgresql://${USER}@/${DEMO_PG_DB:-te03_vault_test}?host=${DEMO_PG_HOST:-/var/run/postgresql}"
+  export VAULT_DB_URL="${VAULT_DB_URL:-${BASE}&schema=demo_vault}"
+  export COMPLIANCE_DB_URL="${COMPLIANCE_DB_URL:-${BASE}&schema=demo_compliance&logs_schema=demo_masked}"
+fi
+if [ -n "$COMPLIANCE_DB_URL" ]; then
+  echo "PostgreSQL mode: audit chain, lineage, consents and masked logs -> the compliance schemas; vault -> VAULT_DB_URL"
+  $PY -m shared.compliance_db.migrate || { echo; echo "Could not set up the compliance schema (see above)."; exit 1; }
+fi
 
 if [ -z "$DEMO_PORT" ]; then
   for p in $(seq 8808 8830); do

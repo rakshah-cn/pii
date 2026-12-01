@@ -12,6 +12,7 @@ Robustness (tuned on the HARD dev set, checked on the untouched hard TEST set):
 Safety against masking ordinary words: ambiguous words ('one','do','oh', teens) never start a run on
 their own; a plain run needs >=3 digit-units; short runs count only when 'armed'.
 """
+import functools
 import re
 import unicodedata
 
@@ -26,12 +27,13 @@ _FILL = {w.lower() for ws in spoken.FILLERS.values() for w in ws} | {"hmm", "yes
 _TENS = {"twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"}
 _TEENS = {"ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
           "eighteen", "nineteen"}
+_UNITS = {"one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
 _HOMO = {"to", "too", "for", "ate", "won", "nil"}
 AMBIG = {"do", "oh", "one"} | _TEENS
 _STOP_AFTER = {"hundred", "thousand", "lakh", "lakhs", "crore", "rupees", "rupee", "rs", "percent", "%", "paise"}
 _FUZZ_WORDS = sorted({w for lang, rows in spoken.LEX.items() if lang != "en" for ws in rows for w in ws if len(w) >= 3})
 _MK = ("D", "W", "L", "M", "T", "FW")
-_fuzz_cache = {}
+CACHE_MAX = 4096                    # the word caches below are LRU-bounded: they used to take every alphabetic word of every message for the life of the process (1 Dec audit)
 _ZW = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)     # zero-width chars: ignore when classifying
 _HOMO_DIGIT = {"to": "2", "too": "2", "for": "4", "ate": "8", "won": "1", "nil": "0"}
 _TENS_VAL = {"twenty": 2, "thirty": 3, "forty": 4, "fifty": 5, "sixty": 6, "seventy": 7, "eighty": 8, "ninety": 9}
@@ -42,8 +44,6 @@ _LEX_PAIRS = [(w.casefold(), str(d)) for lang, rows in spoken.LEX.items() for d,
               if len(w) >= 4 or (lang != "en" and len(w) >= 3)]
 _LEX_PAIRS_NONEN = [(w.casefold(), str(d)) for lang, rows in spoken.LEX.items() if lang != "en"
                     for d, ws in enumerate(rows) for w in ws if len(w) >= 3]
-_relaxed_cache = {}
-_relaxed_ne_cache = {}
 
 
 def _ed1(a, b):
@@ -62,10 +62,9 @@ def _ed1(a, b):
     return a[i:] == b[i + 1:]
 
 
+@functools.lru_cache(maxsize=CACHE_MAX)
 def _fuzzy(c):
-    if c not in _fuzz_cache:
-        _fuzz_cache[c] = len(c) >= 3 and any(_ed1(c, w) for w in _FUZZ_WORDS)
-    return _fuzz_cache[c]
+    return len(c) >= 3 and any(_ed1(c, w) for w in _FUZZ_WORDS)
 
 
 def _wordish(w):
@@ -89,11 +88,10 @@ def _lev(a, b, maxd):
     return prev[-1]
 
 
+@functools.lru_cache(maxsize=CACHE_MAX)
 def relaxed_digit(c):
     """Digit a garbled word most likely stands for (<=2 typos; <=1 for short/English words), else None.
     Only used NEXT TO an already-accepted number, so ordinary words are not affected."""
-    if c in _relaxed_cache:
-        return _relaxed_cache[c]
     res = None
     if _wordish(c) and len(c) >= (3 if any(ord(ch) > 127 for ch in c) else 4):
         native = any(ord(ch) > 127 for ch in c)
@@ -105,25 +103,23 @@ def relaxed_digit(c):
             dist = _lev(c, w, lim)
             if dist <= lim and dist < best:
                 best, res = dist, d
-    _relaxed_cache[c] = res
     return res
 
 
+@functools.lru_cache(maxsize=CACHE_MAX)
 def relaxed_digit_nonen(c):
     """Like relaxed_digit but only against Indian-language digit words (safe to use anywhere in an armed run)."""
-    if c not in _relaxed_ne_cache:
-        res, best = None, 3
-        if _wordish(c) and len(c) >= 3:
-            native = any(ord(ch) > 127 for ch in c)
-            for w, d in _LEX_PAIRS_NONEN:
-                if not native and w[0] != c[0]:
-                    continue
-                lim = 2 if len(w) >= 5 else 1
-                dist = _lev(c, w, lim)
-                if dist <= lim and dist < best:
-                    best, res = dist, d
-        _relaxed_ne_cache[c] = res
-    return _relaxed_ne_cache[c]
+    res, best = None, 3
+    if _wordish(c) and len(c) >= 3:
+        native = any(ord(ch) > 127 for ch in c)
+        for w, d in _LEX_PAIRS_NONEN:
+            if not native and w[0] != c[0]:
+                continue
+            lim = 2 if len(w) >= 5 else 1
+            dist = _lev(c, w, lim)
+            if dist <= lim and dist < best:
+                best, res = dist, d
+    return res
 
 
 def _classify(core, armed=False):
@@ -150,10 +146,28 @@ def _classify(core, armed=False):
     return None, 0
 
 
+_JOINER = re.compile(r"(?<=[^\s\d\-/_,])[\-/_,]+(?=[^\s\d\-/_,])")        # a hyphen / slash / underscore / comma BETWEEN two non-digit characters: 'nine-eight-seven' is three words
+
+
+def _pieces(text):
+    """The whitespace-separated words of `text` as (start, end), with words glued by - / _ , split into their parts (offsets stay valid). A joiner next to a digit ('98450-12345', 'ID-12') is
+    not split. Before (1 Dec audit) 'nine-eight-seven-...' was ONE unknown word, so a number said that way was not found."""
+    for m in _TOK.finditer(text):
+        w, base, pos = m.group(), m.start(), 0
+        joiners = list(_JOINER.finditer(w))
+        for k, j in enumerate(joiners):
+            left = w[(joiners[k - 1].end() if k else 0):j.start()].casefold()
+            right = w[j.end():(joiners[k + 1].start() if k + 1 < len(joiners) else len(w))].casefold()
+            if left in _TENS and right in _UNITS:                    # 'eighty-four' is ONE number (an amount: 'three thousand one hundred eighty-four rupees'), not two digit words
+                continue
+            yield base + pos, base + j.start()
+            pos = j.end()
+        yield base + pos, base + len(w)
+
+
 def _tokens(text, excl, armed=False):
     toks = []
-    for m in _TOK.finditer(text):
-        s, e = m.span()
+    for s, e in _pieces(text):
         while s < e and text[s] in _P:
             s += 1
         while e > s and text[e - 1] in _P:

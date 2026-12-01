@@ -77,6 +77,6 @@ class Detector:
                 nm.update(text, spans)
                 per_turn.append(spans)
             if self.resolve:                    # merge, type, join (see resolve.py); offsets stay valid
-                per_turn = resolve_call(norm_texts, [t["speaker"] for t in turns], per_turn)
+                per_turn = resolve_call(norm_texts, [t.get("speaker") for t in turns], per_turn)
             results.append(per_turn)
         return results

@@ -8,6 +8,7 @@ import glob
 import hashlib
 import json
 import os
+import threading
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -52,6 +53,26 @@ def legacy_id(stem, line):
     return f"{stem}#{hashlib.sha1(line.strip().encode('utf-8')).hexdigest()[:8]}"
 
 
+def plain_text(body):
+    """What a person would read in a record: its string and number values, joined with ' | ' (no JSON syntax, no escaping). The sealed matchers used to get json.dumps(record), where a newline is
+    the two characters backslash + n, so a phone number split over two lines, or a name between tabs, was invisible to them (1 Dec audit). Keys are not part of it."""
+    out = []
+
+    def walk(v):
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            out.append(str(v))
+    walk(body)
+    return " | ".join(out)
+
+
 class JsonlStore(StoreAdapter):
     """One JSON object per line. Ids come from the 'id' field, or '<file>#<line>' when absent (legacy dumps)."""
 
@@ -72,30 +93,52 @@ class JsonlStore(StoreAdapter):
         self.has_embeddings = any("embedding" in r for r in self.rows)
 
     def _flush(self):
-        with open(self.path, "w", encoding="utf-8") as f:
-            for r in self.rows:
-                out = {k: v for k, v in r.items() if k != "_rid" and not (k == "id" and r.get("_rid") == v)}
-                f.write(json.dumps(out, ensure_ascii=False) + "\n")
+        """Write the whole store to a temp file, then replace the real one: a failure (or a crash) in the middle leaves the OLD store intact. Before (1 Dec audit) the file was truncated first,
+        so a failed write left a half-written store, and a row that could not be serialised blocked every later write."""
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                for r in self.rows:
+                    out = {k: v for k, v in r.items() if k != "_rid" and not (k == "id" and r.get("_rid") == v)}
+                    f.write(json.dumps(out, ensure_ascii=False) + "\n")
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def records(self):
         for r in self.rows:
             body = {k: v for k, v in r.items() if k not in ("embedding", "_rid")}
-            yield r["id"], json.dumps(body, ensure_ascii=False), body
+            yield r["id"], plain_text(body), body
 
     def count(self):
         return len(self.rows)
 
     def put(self, record):
+        had = self.has_embeddings
         self.rows.append(record)
-        self.has_embeddings = self.has_embeddings or "embedding" in record
-        self._flush()
+        self.has_embeddings = had or "embedding" in record
+        try:
+            self._flush()
+        except BaseException:                                  # a record that cannot be stored must not stay in memory and poison every later write
+            self.rows.pop()
+            self.has_embeddings = had
+            raise
 
     def delete(self, ids):
         ids = set(ids)
-        before = len(self.rows)
-        self.rows = [r for r in self.rows if r["id"] not in ids]
-        self._flush()
-        return before - len(self.rows)
+        old = self.rows
+        self.rows = [r for r in old if r["id"] not in ids]
+        try:
+            self._flush()
+        except BaseException:                                  # the file was not changed: memory must not say it was
+            self.rows = old
+            raise
+        return len(old) - len(self.rows)
 
     def embeddings(self):
         return [(r["id"], r["embedding"]) for r in self.rows if "embedding" in r]

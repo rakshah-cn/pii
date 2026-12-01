@@ -61,11 +61,20 @@ class ContextService:
             except (KeyStateError, DecryptionError, ValueError):
                 return None
 
-    def save(self, borrower_id, conversation_id, state: dict, caller) -> int:
-        """Replace the stored context; returns the new version."""
+    def save(self, borrower_id, conversation_id, state: dict, caller, ttl_seconds=None) -> int:
+        """Replace the stored context; returns the new version.
+        ttl_seconds: how long THIS write may live (counted from now). A caller can only SHORTEN what the retention policy allows (context_ttl_seconds is the ceiling): a service that asks for
+        longer than the policy gets the policy's value, so no client can stretch how long raw turns are kept."""
         c = self.ctx
         c.engine.authorize(caller, "context", borrower_id)
         self._check(borrower_id, conversation_id)
+        ceiling = c.settings.retention.context_ttl_seconds
+        if ttl_seconds is None:
+            ttl = ceiling
+        elif isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or not (0 < ttl_seconds):
+            raise ValidationFailed("invalid_request")
+        else:
+            ttl = min(float(ttl_seconds), ceiling)
         plain = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
         if len(plain.encode("utf-8")) > MAX_BYTES:
             raise ValidationFailed("context_too_large")
@@ -80,6 +89,6 @@ class ContextService:
                 counter = c.repo.allocate_nonces(tx, key["key_id"], 1, c.settings.key_usage_limit)
                 nonce, ct = enc.encrypt(dek, plain, self._aad(borrower_id, conversation_id, key["key_id"], version), nonce=c.nonces.nonce(counter))
                 now = c.clock()
-                c.repo.put_context(tx, borrower_id, conversation_id, key["key_id"], ct, nonce, version, now, now + c.settings.retention.context_ttl_seconds)
+                c.repo.put_context(tx, borrower_id, conversation_id, key["key_id"], ct, nonce, version, now, now + ttl)
                 return version
         return self.tokenizer._run(work, "CONTEXT_SAVE", borrower_id, None, caller)

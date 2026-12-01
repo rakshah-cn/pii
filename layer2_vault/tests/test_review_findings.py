@@ -298,5 +298,47 @@ def test_four_word_name_with_initials_is_a_name_not_an_address():
     assert m.names and not m.addrs and m.name("Tiwari paid") is not None
 
 
+# ---- 1 Dec 2026 audit: the sealed matcher decided what a stored value IS from its text alone, so some strong identifiers were treated as weak "single names"
+def test_email_upi_ip_and_lowercase_codes_are_strong_matches_not_weak_names():
+    """Found by the 1 Dec audit: an e-mail, a UPI id, an IP address and a lower-case PAN fell through to 'name_single' (Layer 6 never auto-deletes that), so a stray copy survived."""
+    from layer2_vault.core.sealed_match import SealedMaterial, STRONG
+    for stored, text in (("ramesh.kumar@gmail.com", "DEBUG user contact Ramesh.Kumar@Gmail.com saved"), ("ramesh@okhdfcbank", "refund to ramesh@okhdfcbank done"),
+                         ("abcde1234f", "kyc pan ABCDE1234F verified"), ("ABCDE1234F", "kyc pan abcde1234f verified"), ("192.168.1.45", "login from 192.168.1.45 ok")):
+        m = SealedMaterial([stored])
+        assert m.classify(text) == STRONG and m.classify_collapsed(text) in (STRONG, None), (stored, m.classify(text))
+    assert SealedMaterial(["ramesh@okhdfcbank"]).classify("refund to suresh@okhdfcbank done") is None, "another person's id is not a copy"
+
+
+def test_a_phone_number_written_in_another_digit_script_is_still_a_copy():
+    """Found by the 1 Dec audit: a number stored in Devanagari digits was not found as ASCII digits in a downstream copy, and the other way round."""
+    from layer2_vault.core.sealed_match import SealedMaterial, STRONG
+    for stored, text in (("९८४५०१२३४५", "crm phone 9845012345"), ("9845012345", "crm phone ९८४५०१२३४५"), ("೯೮೪೫೦೧೨೩೪೫", "mobile 98450 12345"), ("98450 12345", "फोन ९८४५० १२३४५")):
+        m = SealedMaterial([stored])
+        assert m.classify(text) == STRONG, (stored, text)
+        assert m.classify_collapsed(text) == STRONG, (stored, text)
+    assert SealedMaterial(["९८४५०१२३४५"]).classify("crm phone 9845012346") is None, "a different number is still not a match"
+
+
+def test_a_name_stored_with_an_honorific_matches_the_same_name_without_it():
+    from layer2_vault.core.sealed_match import SealedMaterial, NAME_FULL
+    m = SealedMaterial(["Mr. Ramesh Kumar"])
+    assert m.name("customer Ramesh Kumar called back") == NAME_FULL and m.name("Mr. Ramesh Kumar called back") == NAME_FULL
+    assert SealedMaterial(["Dr. Anita Rao"]).name("note: Anita Rao paid") == NAME_FULL
+
+
+def test_the_matcher_does_not_start_treating_weak_things_as_strong():
+    from layer2_vault.core.sealed_match import SealedMaterial, STRONG
+    assert SealedMaterial(["15/03/1985"]).classify("dob=15/03/1985") != STRONG, "a date of birth is shared by many people: still only a weak match"
+    assert SealedMaterial(["Ramesh"]).classify("Ramesh called") != STRONG
+    assert SealedMaterial(["Hello"]).classify("hello there") != STRONG
+
+
+def test_scan_text_finds_a_number_held_in_another_digit_script():
+    """The vault-side scan (the gateway audit's 'does a value we hold still appear?') has the same digit-script blind spot."""
+    from layer2_vault.services.internal_ops import InternalOps
+    assert InternalOps._hits([("<PHONE_1>", "९८४५०१२३४५")], "my number is 9845012345 ok", 4) == [("<PHONE_1>", 13, 23)]
+    assert InternalOps._hits([("<PHONE_1>", "9845012345")], "मेरा नंबर ९८४५०१२३४५ है", 4)
+
+
 if __name__ == "__main__":
     run(globals())

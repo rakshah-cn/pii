@@ -89,7 +89,9 @@ class PhoneLine:
         return base64.b64encode(hmac.new(self._token.encode(), s.encode("utf-8"), hashlib.sha1).digest()).decode()
 
     def valid(self, url, pairs, signature):
-        return bool(signature) and hmac.compare_digest(self.sign(url, pairs), signature)
+        if not signature or not isinstance(signature, str):
+            return False
+        return hmac.compare_digest(self.sign(url, pairs).encode("ascii"), signature.encode("utf-8", "replace"))      # bytes: compare_digest(str, str) raises TypeError for a non-ASCII header (a 500, not a 403)
 
     # ---- which borrower the next incoming call is -----------------------------------------------------------------
     def arm(self, borrower_id, ttl=600):
@@ -210,7 +212,7 @@ class PhoneLine:
             audio_b64, _e, _m = self.mgr.speak(line, call, sample_rate=8000)
             return self._reply(call, line, audio_b64)
         self.silent[call_id] = 0
-        end = bot.is_goodbye(out["bot_say"]) or call.n >= self.max_turns          # the bot said goodbye, or the call hit its turn cap: play its last line, then hang up
+        end = bool(out.get("goodbye")) or call.n >= self.max_turns          # the CUSTOMER ended it (and the bot closed), or the call hit its turn cap: play the last line, then hang up
         if end:
             self._finish_async(call_id)
         return self._reply(call, out["bot_say"], out.get("bot_audio_b64"), hangup=end)
@@ -260,8 +262,23 @@ def build(srv, mgr, line):
         finally:
             srv.REQ.reset(tok)
 
+    async def read_capped(request, cap=65536):
+        """The body, never more than `cap` bytes (a Twilio webhook is a few hundred): refused with 413 from Content-Length, or while it streams, BEFORE the signature is checked. Before (1 Dec audit)
+        the whole body was buffered first, so an unauthenticated caller could make the server hold any amount of memory."""
+        try:
+            if int(request.headers.get("content-length") or 0) > cap:
+                raise HTTPException(413, "request_too_large")
+        except ValueError:
+            raise HTTPException(400, "bad_content_length") from None
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > cap:
+                raise HTTPException(413, "request_too_large")
+        return body
+
     async def verified(request):
-        body = (await request.body()).decode("utf-8", "replace")
+        body = (await read_capped(request)).decode("utf-8", "replace")
         pairs = parse_qsl(body, keep_blank_values=True)
         url = line.base + request.url.path + (("?" + request.url.query) if request.url.query else "")
         if not line.valid(url, pairs, request.headers.get("x-twilio-signature")):

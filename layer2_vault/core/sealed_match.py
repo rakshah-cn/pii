@@ -6,9 +6,22 @@ or a plain bool. Layer 6 (the erasure agent) gets only those answers, so the age
 Moved here from layer6_erasure/tools.py (Layer 2 spec: Layer 6 must not retrieve plaintext).
 """
 import re
+import unicodedata
 
 _PAN = re.compile(r"[A-Z]{5}\d{4}[A-Z]")
 _KEEP = re.compile(r"[^0-9a-zऀ-෿]")
+_CODE = re.compile(r"[A-Za-z0-9]{8,}")                                   # one token, any case (a lower-case PAN / loan id typed by a customer is still the same identifier)
+_HANDLE = re.compile(r"[^\s@]{1,64}@[^\s@]{2,64}")                       # e-mail address or UPI id: one token with an '@' in it
+_IPV4 = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_HONORIFICS = frozenset({"mr", "mrs", "ms", "miss", "dr", "shri", "smt", "sri"})
+
+
+def ascii_digits(s):
+    """Digits of every script (Devanagari, Kannada, Tamil, Arabic-Indic, full-width ...) -> '0'-'9', one character for one character (offsets do not move). A number stored in one script is
+    still a copy when a downstream system wrote it in another."""
+    if s.isascii():
+        return s
+    return "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in s)
 STRONG, ADDRESS, NAME_FULL, NAME_SINGLE, NAME_EMBEDDED = "strong", "address", "name_full", "name_single", "name_embedded"
 
 # NAME_EMBEDDED: the full name is there, but only INSIDE a longer capitalised name ('A. Yadav' in 'Arjun A. Yadav'), which is probably another person. Found by the scale evidence:
@@ -45,17 +58,22 @@ class SealedMaterial:
     def __init__(self, raws):
         self.digits, self.codes, self.names, self.addrs = [], [], [], []
         for r in raws:
-            r = r.strip()
+            r = ascii_digits(r.strip())
             if re.fullmatch(r"[\d\s\-+]+", r) and len(re.sub(r"\D", "", r)) >= 6:
                 self.digits.append(re.sub(r"\D", "", r))
-            elif _PAN.fullmatch(r) or (re.fullmatch(r"[A-Z0-9]{8,}", r) and any(c.isdigit() for c in r)):
-                self.codes.append(r.casefold())
+            elif _PAN.fullmatch(r.upper()) or (_CODE.fullmatch(r) and any(c.isdigit() for c in r)) or _HANDLE.fullmatch(r) or _IPV4.fullmatch(r):
+                self.codes.append(r.casefold())                  # strong identifiers: before (1 Dec audit) an e-mail, a UPI id, an IP or a lower-case PAN fell through to the weak 'single name' kind
             elif "," in r or len([w for w in r.split() if not _INITIAL.fullmatch(w)]) >= 4:        # (initials do not make a name an address: 'Usha M. K. Tiwari' is a name)
                 if len(r) >= 12:
                     self.addrs.append(" ".join(r.split()).casefold())
             elif r:
                 n = " ".join(r.split()).casefold()
                 self.names.append(n)
+                bare = [w for w in n.split()]
+                while len(bare) > 1 and bare[0].strip(".,") in _HONORIFICS:
+                    bare.pop(0)
+                if len(bare) < len(n.split()):                 # 'Mr. Ramesh Kumar' is also a copy when a note says 'Ramesh Kumar'
+                    self.names.append(" ".join(bare))
                 if any(_INITIAL.fullmatch(w) for w in n.split()):          # 'S. Nadar': a copy that writes only the surname, or the initial differently ('Nadar S', 'NADAR S'), is still a copy
                     self.names += [w.strip(".,") for w in n.split() if not _INITIAL.fullmatch(w) and len(w.strip(".,")) >= 3]       # (single words: reported for a human, never deleted by themselves)
         self._dpat = [re.compile(r"(?<!\d)" + (r"(?:\+?91[ \-]?|0)?" if len(d) == 10 else "")
@@ -65,15 +83,16 @@ class SealedMaterial:
         return bool(self.digits or self.codes or self.names or self.addrs)
 
     def strong(self, text):
+        text = ascii_digits(text)
         low = text.casefold()
         return any(p.search(text) for p in self._dpat) or any(c in low for c in self.codes)
 
     def address(self, text):
-        t = " ".join(text.split()).casefold()
+        t = " ".join(ascii_digits(text).split()).casefold()
         return any(a in t for a in self.addrs)
 
     def name(self, text):
-        o = " ".join(text.split())
+        o = " ".join(ascii_digits(text).split())
         t = o.casefold()
         full = [n for n in self.names if len(n.split()) >= 2 and n in t]
         if full:
@@ -100,8 +119,8 @@ class SealedMaterial:
 
     def classify_collapsed(self, text):
         """Second, different matcher: drop everything except letters/digits, substring-search the long identifiers (>= 8)."""
-        keys = [d for d in self.digits if len(d) >= 8] + [c for c in self.codes if len(c) >= 8]
-        flat = _KEEP.sub("", text.casefold())
+        keys = [d for d in self.digits if len(d) >= 8] + [k for k in (_KEEP.sub("", c) for c in self.codes) if len(k) >= 8]     # codes are collapsed the same way as the text ('a.b@c.com' -> 'abccom')
+        flat = _KEEP.sub("", ascii_digits(text).casefold())
         return STRONG if any(k in flat for k in keys) else None
 
     def probe_text(self):

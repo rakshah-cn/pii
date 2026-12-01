@@ -17,9 +17,50 @@ _BYE = re.compile(r"\b(good\s?bye|bye|have a (good|nice|great|wonderful) day|tak
 
 
 def is_goodbye(text):
-    """True when the bot's line ends the call (so a phone line hangs up / a screen generates the disposition instead of waiting for an answer)."""
+    """True when the bot's line contains a closing word (the bot says one ONLY when the customer is done; see FIXED_RULES)."""
     t = text or ""
     return bool(_BYE.search(t)) or any(L["goodbye"] in t for L in config.get()["languages"].values())
+
+
+# The CUSTOMER decides when the conversation ends. Strong end phrases, or a bare "thanks" (short, no question, no yes/please): "yes thanks" or "thanks, and when is it due?" do not end it.
+_END_STRONG = re.compile(r"\b(bye|good\s?bye|that'?s (all|it)|nothing else|stop (calling|messaging|texting)|don'?t (call|message|text)|leave me alone|have to go|got to go|gotta go|talk (to you )?later|see you)\b"
+                         r"|अलविदा|बस (इतना|यही|बहुत)|रखता हूँ|रखती हूँ|फोन मत|मैसेज मत|निरोप|बस,? एवढंच|फोन करू नका|ठेवतो|ठेवते", re.I)
+_THANKS = re.compile(r"\b(thanks|thank you|thankyou|thx)\b|धन्यवाद|शुक्रिया|आभार", re.I)
+_NOT_JUST_THANKS = re.compile(r"\?|\b(yes|yeah|yep|sure|please|and|but|when|how|what|can|will|also)\b", re.I)
+
+
+def customer_closing(text):
+    t = (text or "").strip()
+    if _END_STRONG.search(t):
+        return True
+    return bool(_THANKS.search(t)) and len(t.split()) <= 4 and not _NOT_JUST_THANKS.search(t)
+
+
+def _sentences(text):
+    return [x.strip() for x in re.split(r"(?<=[.!?\u0964])\s+", (text or "").strip()) if x.strip()]
+
+
+def _closing_sentence(sentence):
+    if _BYE.search(sentence):
+        return True
+    return any(sentence.strip() == g for L in config.get()["languages"].values() for g in _sentences(L["goodbye"]))
+
+
+def drop_closing(text, language="English"):
+    """The model wrote a goodbye although the customer has not ended the conversation: remove the closing sentence(s). If nothing is left, ask the follow-up question instead."""
+    kept = [p for p in _sentences(text) if not _closing_sentence(p)]
+    return " ".join(kept) if kept else config.line(language, "followup")
+
+
+def duration_words(seconds):
+    """'a minute', 'two minutes' ...: the platform note about silence uses words, because digits in a transcript are masked."""
+    s_ = int(seconds)
+    names = {1: "a minute", 2: "two minutes", 3: "three minutes", 4: "four minutes", 5: "five minutes", 10: "ten minutes"}
+    return names.get(s_ // 60, "a long time") if s_ % 60 == 0 and s_ >= 60 else ("a short while" if s_ < 60 else "a long time")
+
+
+def nudge_line(language):
+    return config.line(language, "nudge")
 
 
 def fixed_lines():
@@ -50,12 +91,29 @@ FIXED_RULES = [
     "email or address, and never use the customer's name: say 'you'. If the customer says such a value anyway, do not mention it, comment on it or refuse it: just carry on with the payment question.",
     "Never threaten, never mention legal action or family members, never be rude.",
     "When the customer commits to an amount or a date, repeat it once to confirm and thank them.",
+    "Keep the conversation going and never end it yourself. After every answer, a commitment or an objection, respond to it and ask the next useful question, or ask whether there is anything else "
+    "you can help with about this payment. Do not repeat a question you already asked.",
 ]
 
 
 def style_rule(channel):
     return ("This is a text chat: answer in one or two short sentences, plain words, no lists, no emojis." if channel == "chat" else
             "You are being spoken aloud: answer in ONE short sentence of at most 15 words (two at most), plain words, no lists or symbols. Speech takes longer the longer you talk.")
+
+
+_PRODUCT = re.compile(r"[A-Za-z][A-Za-z \-]{1,38}[A-Za-z]")
+
+
+def safe_product(product, name=None):
+    """The loan product as it may appear in the model's prompt. The prompt does not go through the gateway, so only something that LOOKS like a product (letters, spaces and hyphens, 3-40
+    characters: no digits, no '@', no line breaks) and contains no word of the borrower's own name is used; anything else becomes 'loan'. (1 Dec audit: a CSV cell or the case form could carry
+    a name and a phone number straight into the prompt.)"""
+    if not isinstance(product, str) or not _PRODUCT.fullmatch(product.strip()):
+        return "loan"
+    words = {w.casefold() for w in re.findall(r"[^\W\d_]{3,}", str(name or ""))}
+    if words & {w.casefold() for w in re.findall(r"[^\W\d_]{3,}", product)}:
+        return "loan"
+    return product.strip()
 
 
 def bot_system(profile, channel="voice"):
@@ -65,7 +123,7 @@ def bot_system(profile, channel="voice"):
     names = list(cfg["languages"])
     facts = []
     if p.get("product"):
-        facts.append(f"the loan is a {p['product'].lower()}")
+        facts.append(f"the loan is a {safe_product(p['product']).lower()}")
     if p.get("outstanding"):
         facts.append(f"about Rs {int(p['outstanding']):,} is overdue")
     if p.get("dpd"):
@@ -74,8 +132,8 @@ def bot_system(profile, channel="voice"):
     lang_rule = (f"Reply in the language the customer writes or speaks in ({', '.join(names[:-1]) + ' or ' + names[-1] if len(names) > 1 else names[0]})."
                  + (f" The customer's preferred language is {p['language']}: use it if unsure, and write the whole reply in one language." if p.get("language") else ""))
     rules = [style_rule(channel), lang_rule] + FIXED_RULES + [
-        "When the conversation is complete (the customer committed to pay, refused, disputed, asked for a call back, or said goodbye or asked you to stop), END your last message with exactly ONE closing word "
-        f"in the language you are writing: {words}. Never write more than one of them and never say it before the conversation is complete."]
+        "ONLY when the customer clearly says they are done (goodbye, that is all, thanks and bye, stop calling or messaging), reply with one short closing sentence that ends with exactly ONE closing word "
+        f"in the language you are writing: {words}. Never write a closing word at any other time, not even after a promise to pay."]
     extra = cfg["bot"].get("extra_rules", "").strip()
     return (("You are a polite collections assistant chatting by text with a customer" if channel == "chat" else "You are a polite phone collections assistant calling a customer")
             + " about an overdue loan instalment" + (f" ({', '.join(facts)})" if facts else "") + ".\n"

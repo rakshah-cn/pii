@@ -12,10 +12,8 @@ KEY: VAULT_BACKUP_KEY (hex/base64, >= 32 bytes), held by whoever runs backups/re
 secret (see RUNBOOK.md) but as a different key.
 WHAT A BACKUP DOES NOT DO: a restored backup is the state at backup time. Erasures done AFTER the backup are UNDONE by restoring it: replay them (RUNBOOK.md, 'Restoring a backup').
 Tested: PostgreSQL (pg_dump custom format -> encrypt -> decrypt -> pg_restore into another database/cluster) and SQLite (online backup API)."""
-import base64
 import glob
 import hashlib
-import io
 import json
 import os
 import shutil

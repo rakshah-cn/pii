@@ -21,6 +21,24 @@ from layer9_voice.calls import CallError
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 
 
+async def read_capped(request, cap, error="request_too_large"):
+    """The request body, never reading more than `cap` bytes: refused (413) from Content-Length before anything is read, or as soon as the streamed body crosses the cap. (1 Dec audit: the whole
+    body used to be buffered first and measured afterwards.)"""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                raise HTTPException(413, error)
+        except ValueError:
+            raise HTTPException(400, "bad_content_length") from None
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > cap:
+            raise HTTPException(413, error)
+    return bytes(body)
+
+
 class Start(BaseModel):
     borrower_id: str
     audio: bool = False
@@ -44,6 +62,14 @@ class RowBody(BaseModel):
     dpd: int | None = None
     loan_last4: str = ""
     phone: str = ""
+
+
+class EndBody(BaseModel):
+    reason: str | None = None       # None | "no_response" | "operator"
+
+
+class NudgeBody(BaseModel):
+    audio: bool = False
 
 
 class Say(BaseModel):
@@ -151,7 +177,8 @@ def build(srv, mgr):
     @r.get("/status")
     def status():
         return {"llm": getattr(mgr.chat, "provider", None), "speech_to_text": mgr.stt is not None and getattr(mgr.stt, "configured", True),
-                "text_to_speech": mgr.tts is not None and getattr(mgr.tts, "configured", True), "phone_line": getattr(mgr, "phone", None) is not None, "borrowers": len(mgr.borrowers()), "active_calls": sum(1 for c in mgr.calls.values() if c.status == "active")}
+                "text_to_speech": mgr.tts is not None and getattr(mgr.tts, "configured", True), "phone_line": getattr(mgr, "phone", None) is not None, "borrowers": len(mgr.borrowers()),
+                "idle": {"nudge_seconds": config.limits()["idle_nudge_seconds"], "end_seconds": config.limits()["idle_end_seconds"]}, "active_calls": sum(1 for c in mgr.calls.values() if c.status == "active")}
 
     @r.get("/borrowers")
     def borrowers():
@@ -174,18 +201,23 @@ def build(srv, mgr):
 
     @r.post("/call/{call_id}/audio")
     async def audio(call_id: str, request: Request):
-        body = await request.body()
+        body = await read_capped(request, MAX_AUDIO_BYTES, "audio_too_large")
         if not body:
             raise HTTPException(400, "empty_audio")
-        if len(body) > MAX_AUDIO_BYTES:
-            raise HTTPException(413, "audio_too_large")
         ctype = (request.headers.get("content-type") or "audio/wav").split(";")[0].strip()
         # a whole turn (speech-to-text, model, text-to-speech) takes seconds: run it in a worker thread so it never blocks the server's event loop (and every other request)
         return await run_in_threadpool(run, mgr.turn_from_audio, call_id, body, "audio." + ctype.split("/")[-1].replace("x-", ""), ctype)
 
     @r.post("/call/{call_id}/end")
-    def end(call_id: str):
-        return run(mgr.end, call_id)
+    def end(call_id: str, b: EndBody | None = None):
+        return run(mgr.end, call_id, b.reason if b else None)
+
+    @r.post("/call/{call_id}/nudge")
+    def nudge(call_id: str, b: NudgeBody | None = None):
+        out = run(mgr.nudge, call_id)
+        if out.get("sent") and b and b.audio:
+            out["bot_audio_b64"], out["tts_error"], out["tts_ms"] = mgr.speak(out["bot_say"], mgr.get(call_id))
+        return out
 
     @r.get("/call/{call_id}")
     def state(call_id: str):

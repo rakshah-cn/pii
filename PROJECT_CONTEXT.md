@@ -59,6 +59,7 @@ layer2_vault/   encrypted token vault (modular)   layer3_gateway/     LangGraph 
 layer4_consent/ purpose + consent policy          layer5_lineage/     where-did-the-data-go registry
 layer6_erasure/ LangGraph erasure agent + mocks   layer7_audit/       hash-chained audit log
 layer8_demo/    end-to-end + erasure demos        data/ models/       (gitignored artefacts)
+shared/compliance_db/             PostgreSQL storage for layers 4/5/6/7 (switched on by COMPLIANCE_DB_URL; see its README)
 ```
 Build order that worked: L0 data and scoreboard -> L1 detector (measured on the scoreboard) -> L2 vault -> L3 gateway -> L4/L5/L7 (small) -> L6 agent -> L8 demo. Then L2 and L3 were rebuilt to written specs, and L6 was hardened.
 
@@ -76,6 +77,8 @@ Build order that worked: L0 data and scoreboard -> L1 detector (measured on the 
 | L6 | `python -m layer6_erasure.test_erasure` | 19 pass |
 | L7 | `python -m layer7_audit.test_audit` | 5 pass |
 | L8 | `python -m layer8_demo.test_end_to_end` | passes (ends CLEAN) |
+| L4-L7 on PostgreSQL | `COMPLIANCE_TEST_DB_URL='postgresql://USER@/DB?host=/var/run/postgresql' python -m layer3_gateway.test_pg_stack` | 9 pass (config, audit chain, log store, lineage, consent, gateway default, a real Layer 6 erasure) |
+| Compliance roles | `COMPLIANCE_TEST_SUPER_URL='postgresql://SUPERUSER@HOST:PORT/postgres' python -m shared.compliance_db.test_roles` | 1 pass on a scratch cluster (each role can do its job and nothing more); SKIPPED without one |
 | L0 corpus | `python -m layer0_data.audit_corpus data/corpus` | 24 of 24 gates pass (last recorded; not re-run today) |
 | L6 evaluation | `python -m layer6_erasure.evaluate public` | 187/187 seeded copies removed (last recorded; not re-run today) |
 
@@ -91,7 +94,7 @@ Build order that worked: L0 data and scoreboard -> L1 detector (measured on the 
 
 **Row recipe (a "cell" = language x PII type x form x scenario x channel):**
 - `specs.py`: the coverage grid. Scenarios: emi_reminder, dispute, address_update, payment_promise. Forms: written, spoken, split_turns (a number said across two turns), spoken_fillers; PAN/LOAN spoken = letters spelled; names/addresses/etc. written only. Channels: call (speaker-labelled turns), message (chat/SMS style), prompt (an LLM prompt embedding borrower data). Hard cells are sampled more (weights: non-written +2, Kannada/Tamil +1, split +1). About 30% of calls are meant to be PII-free (target; achieved only 16.5%, see limits).
-- `skeleton_lib.py` (+ `skeleton_ext.json`, `skeletons.py`): a template grammar. `(a|b|c)` alternation groups and `{SLOT}` placeholders expand into many sentences. Templates were written by Claude in-session. Roughly 590 base lines in 321 pools plus ~1,595 agent-written extension lines merged by `merge_ext.py` (validated by code, mostly NOT reviewed by a human or native speaker).
+- `skeleton_lib.py` (+ `skeleton_ext.json`): a template grammar. `(a|b|c)` alternation groups and `{SLOT}` placeholders expand into many sentences. Templates were written by Claude in-session. Roughly 590 base lines in 321 pools plus ~1,595 agent-written extension lines merged by `merge_ext.py` (validated by code, mostly NOT reviewed by a human or native speaker).
 - `pii_gen.py`: makes fake values with code (never an LLM): valid-looking Aadhaar/PAN/phone/etc., name and address packs per language.
 - `spoken.py`: digits <-> spoken words per language (`render_digits`, `parse_spoken`, `parse_spelled`). Used both to make spoken data and (in L1) to detect it. Word lists are written from model knowledge and are NOT native-checked.
 - `convo.py`: builds one row from a cell + seed: picks a skeleton, fills slots, computes character offsets, splits numbers across turns.
@@ -218,7 +221,7 @@ API: `Gateway.process({request_id, borrower_id, conversation_id, purpose, text})
 - Audit net: when the detector misses half its spans the leak is 52.4% with the audit off, 16.1% with it on (31.5% without the re-scan after the tripwire upgrade). Audit cannot catch names (no regex can) or PANs spelled letter by letter / split across turns.
 - Spoken tripwire alone sees 74-84% per language on test; 0 false alarms on 26,756 PII-free messages.
 
-**Limits:** real Bedrock tested only lightly; the LLM-level retry cache is per process and lost on restart; two processes writing the same conversation at the same moment: last writer wins; micro-batching of model calls not tried; spoken word lists not native-checked; `AuditLog.append` (L7) is O(n) and delays the reply at volume.
+**Limits:** real Bedrock tested only lightly; the retry replies live in the vault context (8 per conversation, 5-minute sliding expiry); two processes writing the same conversation at the same moment: last writer wins; micro-batching of model calls not tried; spoken word lists not native-checked; the shared conversation context is bounded (300 name parts, 64 number records, 64 KiB) and drops the OLDEST entries first; with the default non-strict events a down audit sink lets the message through and is shown as the warning `audit_event_not_written` and counted in `gw.audit_stats` (strict mode blocks instead).
 
 ---------------------------------------------------------------------------------------------------
 
@@ -243,7 +246,7 @@ API: `Gateway.process({request_id, borrower_id, conversation_id, purpose, text})
 **`guarded_write` flow:** record must be a dict -> coerce tag -> borrower hash (L7 keyed HMAC if available, else weaker SHA-256) -> reject if flagged `rehydrated` -> reject `explicit_consent` without `consent_id` -> `policy.decide` -> `adapter.put` (failure = event `write_failed`) -> emit `write_allowed`. Never raises to the caller; denial returns False so the gateway can still answer. Events carry no record body or raw PII (tested). Sink failures are counted in `guard.AUDIT_FAILURES`.
 
 **Measured:** ~0.002 ms per call (in-memory). 16 tests.
-**Limits:** no consent registry (a `consent_id` is only claimed, never checked for existence, owner, scope, expiry or withdrawal); no withdrawal propagation or purpose-scoped erasure; no retention on tags; the `rehydrated` guard relies on the caller setting the flag; the gateway checks purpose per turn but its store write is not yet routed through `guarded_write`; the old `WriteGuard` does not emit to L7.
+**Limits:** the consent registry is an in-memory / PostgreSQL stand-in (a grant is an upsert: it can revive a withdrawn id or move it to another borrower, and grants / withdrawals leave no audit event); no withdrawal propagation or purpose-scoped erasure; no retention on tags; the `rehydrated` guard relies on the caller setting the flag; the gateway's log write DOES go through `guarded_write` (layer3_gateway/persist.py) when persistence is on; the old `WriteGuard` does not emit to L7. Audit events carry only identifier-shaped purposes / ids (anything else is written as `invalid`).
 
 ---------------------------------------------------------------------------------------------------
 
@@ -254,7 +257,7 @@ API: `Gateway.process({request_id, borrower_id, conversation_id, purpose, text})
 **Key idea:** the tree is deliberately INCOMPLETE in practice (pipelines forget to register things), so the registry also keeps INVERTED INDEXES (by token, by conversation, by name-hash) that the erasure agent uses to find records the tree never saw. It stores only ids and keyed hashes, never raw values.
 
 **API (used by L6):** `add_borrower`, `add_conversation`, `register`, `register_write` (the one call the gateway should make after a successful L4 write), `known_for`, `conversations_of`, `borrowers_sharing_name`, `forget_borrower` (leaves no index residue, via reverse maps), `save`/`load` (atomic JSON, format version 2), purpose/consent metadata per ref from L4, O(1) per-borrower lookup, thread lock. HMAC key from `LINEAGE_HMAC_KEY` (DEV key + warning if unset).
-**Measured:** 16 tests. **Limits:** not connected to the gateway (nothing auto-registers); in our runs it used the DEV key.
+**Measured:** 16 tests. **Limits:** connected to the gateway when persistence is on (`register_write` after an allowed `guarded_write`; always in PostgreSQL mode); a conversation belongs to ONE borrower (another owner raises); in our runs it used the DEV key.
 
 ---------------------------------------------------------------------------------------------------
 
@@ -291,7 +294,7 @@ Discovery is adaptive (widens when a record reveals a new conversation id), plan
 `chain.py` `AuditLog`: append-only, hash-chained JSONL (`data/stores/audit_log.jsonl`). `hash_i = SHA256(hash_{i-1} + canonical_json(record_i))` with each record carrying `seq`, `ts`, `prev_hash`, `hash`. `verify_chain()` returns `(ok, first_bad_seq, reason)` (reasons: `sequence_gap_or_reorder`, `prev_hash_mismatch`, `record_altered`, `chain_intact`). Borrower ids are stored only as an HMAC-SHA256 keyed hash (`hash_borrower`; key from `AUDIT_HMAC_KEY` or a random mode-600 file `data/stores/.audit_key`). There is no update/delete API. `head()` is the value to anchor externally. `proof.py` `render_proof()` prints a human-readable erasure proof and states both WHAT IT PROVES and WHAT IT DOES NOT.
 Receives: gateway events (L3), consent write events (L4), erasure records (L6).
 **Measured:** 5 tests.
-**Limits:** a tamperer who can rewrite the WHOLE file and recompute hashes defeats a bare chain (anchor `head()` in WORM storage / an external timestamp); **`append` is O(n)** (re-reads the file: 1.4 ms at 1k records, 30 ms at 20k, 160 ms at 100k) and is NOT fixed (needs a stored tail hash); single-process, file-backed.
+**Limits:** a tamperer who can rewrite the WHOLE file and recompute hashes defeats a bare chain (anchor `head()` in WORM storage / an external timestamp); `append` is O(1) (a stored tail, re-read only when another writer changed the file) and safe across threads and processes (flock); a torn last line is reported by `verify_chain()` (`unreadable_record`) and does not stop logging; a caller's own `seq` / `ts` / `prev_hash` / `hash` keys are kept as `caller_*`; the chain is NOT keyed, so anyone who can append can append a record that looks like an erasure proof (see the 1 Dec audit notes); file-backed (PostgreSQL version: `pg_chain.py`).
 
 ---------------------------------------------------------------------------------------------------
 
@@ -304,6 +307,8 @@ Receives: gateway events (L3), consent write events (L4), erasure records (L6).
 4. Runs the erasure agent, prints the hash-chained proof.
 5. Independent verification with a plain file scan (not the agent) plus checks that the vault key is gone and a former token cannot be decrypted. Final line: `CLEAN - no raw value, vault entry or key remains`.
 
+The demo UI is `dpdp-privacy-console.html` (CreditNirvana enterprise style, 11 pages, `/api/erasure/discover` for the read-only Discover preview; see `layer8_demo/UI.md`, section v8).
+
 `erasure_demo.py` seeds the L6 mock stores, shows what L4 refused, runs one request, prints the proof, then proves tamper detection by editing a copy of the audit log. `test_end_to_end.py` asserts the whole stack ends clean and that a name part shares one token. Mock stores live under `data/stores/e2e` and `layer6_erasure` work folders. Suggested pitch story: one borrower, registry-only view versus what the agent found, then the audit proof, then the ablation table.
 
 ---------------------------------------------------------------------------------------------------
@@ -315,7 +320,7 @@ Receives: gateway events (L3), consent write events (L4), erasure records (L6).
 3. Erasure stores and the embedding are MOCKS; the real layout was never provided.
 4. Real AWS KMS was tested once (20 Nov, 8/8 smoke checks; not least-privilege policy, throttling or failover); real Bedrock at volume and real PostgreSQL deployment (TLS, replication, DBA review) are untested.
 5. The 50 ms budget holds at about 4 concurrent clients per process on 16 cores; beyond that add cores or machines (output stays identical across processes).
-6. L4 has no consent registry; L5 is not wired into the gateway; L7 `append` is O(n); no write freeze or trigger endpoint for erasure; backups undo erasures until replayed.
+6. L4's consent registry is a stand-in; no write freeze or trigger endpoint for erasure; backups undo erasures until replayed.
 7. Synthetic data caveats: PII-free share 16.5% (target 30%), thin test/final cells, `corpus_final` still untouched (keep it that way until the final measurement).
 8. Org Claude spend limit was hit on Fri 20 Nov (workflow reviewers failed); avoid launching many agents. The Bedrock judge budget is separate.
 

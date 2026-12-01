@@ -243,6 +243,67 @@ def test_gateway_consent_gate_never_infers_explicit_consent_from_a_consent_id():
     assert seen[0]["explicit_consent"] is False and seen[1]["explicit_consent"] is True
 
 
+def test_free_text_in_a_purpose_or_ids_never_reaches_the_audit_event():
+    """1 Dec audit: the rejection event copied the caller's purpose (and a reason that embeds it) verbatim into the hash-chained log: a name and a phone number could be written into it."""
+    s, a = Store(), Sink()
+    bad = "Ramesh Kumar 9845012345 loan"
+    assert not guarded_write("logs", {"id": "see 9845012345 here", "consent": {"purpose": bad, "borrower_id": "B1"}}, s, a)
+    assert not guarded_write("logs", rec({"purpose": "9845012345", "borrower_id": "B1"}), s, a)
+    assert not guarded_write("my store 98450", rec(new_tag("service", borrower_id="B1")), s, a)
+    for e in a.events:
+        blob = str(e)
+        assert "Ramesh" not in blob and "9845012345" not in blob and "98450" not in blob and "see " not in blob, e
+        assert e["kind"] == "write_rejected"
+    assert [e["purpose"] for e in a.events[:2]] == ["invalid", "invalid"] and a.events[2]["store"] == "invalid" and a.events[2]["purpose"] == "service"
+    assert a.events[1]["reason"].startswith("purpose_not_allowed:invalid"), a.events[1]["reason"]
+    ok = Sink(); assert not guarded_write("logs", rec(new_tag("model_improvement", borrower_id="B1")), Store(), ok)
+    assert ok.events[0]["purpose"] == "model_improvement" and ok.events[0]["reason"] == "purpose_not_allowed:model_improvement->logs", "a real purpose is still reported as it is"
+
+
+def test_a_grant_cannot_revive_a_withdrawn_consent_or_take_over_another_borrowers_id():
+    """1 Dec audit: grant() was an upsert: it revived a withdrawn consent (withdrawn_at back to NULL) and moved an id from one borrower to another."""
+    from .registry import ConsentRegistry
+    r = ConsentRegistry()
+    r.grant("C1", "B1", ["model_improvement"])
+    assert r.withdraw("C1") and not r.check_consent("C1", "B1", "model_improvement")
+    for who, why in (("B1", "consent_withdrawn"), ("B2", "consent_owned_by_another_borrower")):
+        try:
+            r.grant("C1", who, ["model_improvement"])
+        except ValueError as e:
+            assert why in str(e), (who, str(e))
+        else:
+            raise AssertionError("a withdrawn consent id was granted again")
+    assert not r.check_consent("C1", "B1", "model_improvement"), "still withdrawn"
+    r.grant("C2", "B1", ["service"], expires_at=2e9)
+    try:
+        r.grant("C2", "B2", ["service"])
+    except ValueError as e:
+        assert "consent_owned_by_another_borrower" in str(e)
+    else:
+        raise AssertionError("another borrower took the id")
+    assert r.check_consent("C2", "B1", "service") and not r.check_consent("C2", "B2", "service")
+    r.grant("C2", "B1", ["service", "model_improvement"], expires_at=3e9)          # the SAME borrower may renew an active consent
+    assert r.check_consent("C2", "B1", "model_improvement")
+    for bad in ("", "has space", "x" * 200, None, 5):
+        try:
+            r.grant(bad, "B1", ["service"])
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted consent id {bad!r}")
+
+
+def test_grants_renewals_and_withdrawals_leave_audit_events_that_hold_no_borrower_id():
+    from .registry import ConsentRegistry
+    s = Sink()
+    s.hash_borrower = lambda b: "h-" + str(abs(hash(b)))[:6]
+    r = ConsentRegistry(audit=s)
+    r.grant("C-1", "B-SECRET", ["model_improvement"], expires_at=2e9); r.grant("C-1", "B-SECRET", ["model_improvement", "service"]); r.withdraw("C-1"); r.withdraw("C-1"); r.withdraw("nope")
+    kinds = [e["kind"] for e in s.events]
+    assert kinds == ["consent_granted", "consent_renewed", "consent_withdrawn"], kinds                      # a second withdrawal and an unknown id change nothing, so they log nothing
+    assert all(e["consent_id"] == "C-1" and e["borrower_hash"].startswith("h-") for e in s.events) and "B-SECRET" not in str(s.events)
+    assert s.events[0]["purposes"] == ["model_improvement"] and s.events[0]["expires_at"] == 2e9
+
+
 if __name__ == "__main__":
     n = 0
     for k, v in sorted(globals().items()):

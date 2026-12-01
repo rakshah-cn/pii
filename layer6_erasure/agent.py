@@ -66,14 +66,16 @@ def _job_id(request_id, borrower_id):
     return f"L6-{safe}-{hashlib.sha256(str(borrower_id).encode()).hexdigest()[:10]}"
 
 
-def build_agent(root, vault, registry, audit, max_passes=3, registry_path=None, disable=()):
-    """`disable` turns discovery methods off (ablation / testing only): registry, conversation, raw, indep, derivative, probe, filegrep."""
-    catalog = StoreCatalog(root)
+def make_discovery(root, vault, registry, catalog_cls=None, disable=()):
+    """The agent's Discover logic as a stand-alone function. READ-ONLY: it searches (lineage, conversations, sealed raw-value matching inside the vault, derivative links, vector probe, loose files)
+    and returns what it found, it deletes nothing. -> (run_discovery(borrower_id, history=()) -> (hits, methods, new_stores, stores_seen), stores())
+    build_agent uses exactly this, and so does the console's 'Preview Discover' (GET /api/erasure/discover)."""
+    Catalog = catalog_cls or StoreCatalog
     scanner = SealedScanner(vault, registry)
 
     def stores():
         """Fresh adapters each time (files may have changed). Registered + any store nobody registered."""
-        c = StoreCatalog(root)
+        c = Catalog(root)
         return c.registered, c.discover_unregistered()
 
     def run_discovery(b, history=frozenset()):
@@ -126,6 +128,20 @@ def build_agent(root, vault, registry, audit, max_passes=3, registry_path=None, 
         if unreg:
             methods.append("unmapped_store_discovery")
         return list(hits.values()), sorted(set(methods)), new_stores, [a.name for a in allA]
+
+    return run_discovery, stores
+
+
+_DEFAULT_SIGNER = object()
+
+
+def build_agent(root, vault, registry, audit, max_passes=3, registry_path=None, disable=(), catalog_cls=None, signer=_DEFAULT_SIGNER):
+    """`disable` turns discovery methods off (ablation / testing only): registry, conversation, raw, indep, derivative, probe, filegrep.
+    `catalog_cls`: a StoreCatalog subclass that hands the agent other stores (e.g. layer6_erasure.pg_store.make_catalog(PgLogStore(...))); default: the file catalog under `root`."""
+    run_discovery, stores = make_discovery(root, vault, registry, catalog_cls, disable)
+    if signer is _DEFAULT_SIGNER:                           # the process-wide erasure signing key (ERASURE_SIGNING_KEY, or a private dev file); signer=None writes UNSIGNED records (tests)
+        from layer7_audit.signing import default_signer
+        signer = default_signer()
 
     def discover(s: State):
         hits, methods, new_stores, seen = run_discovery(s["borrower_id"])
@@ -198,12 +214,19 @@ def build_agent(root, vault, registry, audit, max_passes=3, registry_path=None, 
                "entries_remaining": remaining}
         if err:
             res["error"] = err
+        lineage_err = None
         if res["key_destroyed"] and remaining == 0:      # only forget the lineage once the vault really is clean (a retry needs it otherwise)
-            registry.forget_borrower(b)
-            if registry_path:
-                registry.save(registry_path)
-        return {"vault": res, "trace": s["trace"] + [f"shred: vault entries deleted={res['entries_deleted']}, key destroyed={res['key_destroyed']}"
-                                                     + (f", ERROR {err}" if err else "")]}
+            try:
+                registry.forget_borrower(b)
+                if registry_path:
+                    registry.save(registry_path)
+            except Exception as e:                       # noqa: BLE001 - the key is ALREADY destroyed: an error here must end in a status and an audit record, never an exception (D6)
+                lineage_err = f"shred:lineage_{_code(e)}"
+        out = {"vault": res, "trace": s["trace"] + [f"shred: vault entries deleted={res['entries_deleted']}, key destroyed={res['key_destroyed']}"
+                                                    + (f", ERROR {err}" if err else "") + (f", LINEAGE ERROR {lineage_err}" if lineage_err else "")]}
+        if lineage_err:
+            out["error"] = lineage_err                   # the lineage registry still lists the borrower: a human has to clean it (status NOT_ERASED, escalate)
+        return out
 
     def audit_node(s: State):
         b = s["borrower_id"]
@@ -227,13 +250,22 @@ def build_agent(root, vault, registry, audit, max_passes=3, registry_path=None, 
         names = sorted(set(s.get("stores_seen", [])) | set(s.get("found", {})))
         rows = [{"store": n, "found": len(s.get("found", {}).get(n, [])), "deleted": s.get("deleted", {}).get(n, 0),
                  "verified_zero": n not in (last_remaining or {}) and last_remaining is not None} for n in names]
-        rec = audit.append({"type": "erasure", "request_id": s["request_id"], "borrower_hash": audit.hash_borrower(b),
-                            "status": status, "passes": s.get("passes", 0), "duration_s": round(time.time() - (s.get("t0") or time.time()), 2),
-                            "stores": rows, "vault": vres, "methods": s.get("methods", []),
-                            "methods_run": [m for m in ALL_METHODS if m not in disable],
-                            "probabilistic": s.get("probabilistic", 0), "unresolved": unresolved[:50],
-                            "unresolved_count": len(unresolved), "unregistered_stores_with_hits": s.get("new_stores", []),
-                            "error": err, "escalate": status != "ERASED_VERIFIED"})
+        body = {"type": "erasure", "request_id": s["request_id"], "borrower_hash": audit.hash_borrower(b),
+                "status": status, "passes": s.get("passes", 0), "duration_s": round(time.time() - (s.get("t0") or time.time()), 2),
+                "stores": rows, "vault": vres, "methods": s.get("methods", []),
+                "methods_run": [m for m in ALL_METHODS if m not in disable],
+                "probabilistic": s.get("probabilistic", 0), "unresolved": unresolved[:50],
+                "unresolved_count": len(unresolved), "unregistered_stores_with_hits": s.get("new_stores", []),
+                "error": err, "escalate": status != "ERASED_VERIFIED"}
+        if signer is not None:
+            body.update(signer.sign(body))                   # signed BEFORE it is appended: the proof of erasure comes from the erasure process, not from whoever can write to the log
+        try:
+            rec = audit.append(body)
+        except Exception as e:                           # noqa: BLE001 - no proof was written: erasure that cannot be proven is NOT_ERASED, and the caller still gets the whole record to re-append
+            status = "NOT_ERASED"
+            rec = {k: v for k, v in dict(body, status=status, error="audit_write_failed", audit_written=False, escalate=True, audit_error=_code(e)).items() if k not in ("sig", "sig_key")}      # (nothing was written: an edited body must not keep the old signature)
+        else:
+            rec["audit_written"] = True
         return {"record": rec, "status": status, "unresolved": unresolved,
                 "trace": s.get("trace", []) + [f"audit: status={status}"]}
 

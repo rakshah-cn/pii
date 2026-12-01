@@ -22,6 +22,7 @@ import threading
 import time
 
 GENESIS = "0" * 64
+_RESERVED = ("seq", "ts", "prev_hash", "hash")      # the chain's own field names
 
 
 def _canon(obj):
@@ -39,16 +40,29 @@ class AuditLog:
         self._tail = None             # (seq, hash) of the last record this instance wrote or read
         self._tail_size = -1          # the file size at that moment: if the file is bigger/smaller now, someone else wrote and the tail is re-read
 
+    MIN_KEY_BYTES = 16
+
     @staticmethod
     def _load_key(key_path):
+        """AUDIT_HMAC_KEY, else a random key file (hackathon default). A key shorter than 16 bytes is refused (an empty key file used to be accepted: every borrower hash was then an HMAC with an
+        EMPTY key). The key file is created exclusively with mode 600 (before: created world-readable, then chmod'ed, and two starting processes could each write a different key)."""
         k = os.environ.get("AUDIT_HMAC_KEY")
         if k:
+            if len(k.encode()) < AuditLog.MIN_KEY_BYTES:
+                raise ValueError("audit_key_too_short: AUDIT_HMAC_KEY must be at least 16 bytes")
             return k.encode()
-        if not os.path.exists(key_path):                      # hackathon default: random key on disk, mode 600
-            with open(key_path, "wb") as f:
+        try:
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass                                              # someone (or an earlier run) made it: read it below
+        else:
+            with os.fdopen(fd, "wb") as f:
                 f.write(os.urandom(32))
-            os.chmod(key_path, 0o600)
-        return open(key_path, "rb").read()
+        with open(key_path, "rb") as f:
+            key = f.read()
+        if len(key) < AuditLog.MIN_KEY_BYTES:
+            raise ValueError("audit_key_file_too_short: refusing to use it (delete it to make a new one, but then older borrower hashes no longer match)")
+        return key
 
     def hash_borrower(self, borrower_id):
         return hmac.new(self.key, str(borrower_id).encode(), hashlib.sha256).hexdigest()
@@ -59,17 +73,23 @@ class AuditLog:
 
     @staticmethod
     def _read_tail(fd, size):
-        """(seq, hash) of the LAST record of the open file, reading only its end. (-1, GENESIS) for an empty file."""
+        """(seq, hash) of the LAST READABLE record of the open file, reading only its end. (-1, GENESIS) for an empty file. A torn last line (a crash in the middle of a write) is skipped, not
+        fatal: before (1 Dec audit) it made every later append raise, so one bad write stopped the audit log for good."""
         if size == 0:
             return -1, GENESIS
-        window = min(size, 65536)
-        data = os.pread(fd, window, size - window)
-        lines = [l for l in data.splitlines() if l.strip()]
-        if len(lines) < 2 and window < size:                     # a record longer than the window: read the whole file (rare)
-            data = os.pread(fd, size, 0)
-            lines = [l for l in data.splitlines() if l.strip()]
-        last = json.loads(lines[-1])
-        return last["seq"], last["hash"]
+        for window in (min(size, 65536), size):                 # the end of the file first; the whole file only when a record is longer than the window (rare)
+            data = os.pread(fd, window, size - window)
+            for line in reversed(data.splitlines()):
+                if not line.strip():
+                    continue
+                try:
+                    last = json.loads(line)
+                    return last["seq"], last["hash"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+            if window == size:
+                break
+        return -1, GENESIS
 
     def head(self):
         """The hash of the newest record (the value to anchor). O(1)."""
@@ -79,8 +99,15 @@ class AuditLog:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _reserve(record):
+        return {(f"caller_{k}" if k in _RESERVED else k): v for k, v in record.items()}
+
     def append(self, record):
-        """Add a record. `record` must not contain raw personal data (callers pass ids/counts only). Safe for many threads and processes; O(1)."""
+        """Add a record. `record` must not contain raw personal data (callers pass ids/counts only). Safe for many threads and processes; O(1).
+        The chain's own field names (seq, ts, prev_hash, hash) are reserved: a caller's value under one of them is kept as `caller_<name>` (before, a caller's own 'hash' key was hashed but then
+        replaced, so the chain reported 'record_altered' at an honest record)."""
+        record = self._reserve(record)
         with self._lock:
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)       # append only: no update/delete API exists
             try:
@@ -91,17 +118,37 @@ class AuditLog:
                 seq, prev = self._tail[0] + 1, self._tail[1]
                 body = dict(record, seq=seq, ts=round(time.time(), 3), prev_hash=prev)
                 body["hash"] = hashlib.sha256((prev + _canon(body)).encode()).hexdigest()
-                line = (json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8")
-                os.write(fd, line)
-                self._tail, self._tail_size = (seq, body["hash"]), size + len(line)
+                data = (json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8")
+                if size and os.pread(fd, 1, size - 1) != b"\n":                          # a torn last line has no newline: end it, so this record is not glued to it (verify_chain still reports the damage)
+                    data = b"\n" + data
+                try:
+                    view, done = memoryview(data), 0
+                    while done < len(data):                                             # os.write may write less than asked (disk full, signals): finish it, or take the partial line back
+                        done += os.write(fd, view[done:])
+                except OSError:
+                    os.ftruncate(fd, size)
+                    self._tail = None
+                    raise
+                self._tail, self._tail_size = (seq, body["hash"]), size + len(data)
                 return body
             finally:
                 os.close(fd)
 
+    def _lines(self):
+        """The stored records as text, oldest first (the file's lines). PgAuditLog overrides this to read its table, so verify_chain() works the same way on both."""
+        with open(self.path, encoding="utf-8", errors="replace") as f:
+            return [l for l in f if l.strip()]
+
     def verify_chain(self):
-        """Returns (ok, first_bad_seq_or_None, reason)."""
+        """Returns (ok, first_bad_seq_or_None, reason). A line that cannot be read is reported ('unreadable_record'), never raised: a damaged log must be reportable."""
         prev = GENESIS
-        for i, r in enumerate(self.records()):
+        for i, line in enumerate(self._lines()):
+            try:
+                r = json.loads(line)
+                if not isinstance(r, dict):
+                    raise ValueError("not an object")
+            except ValueError:
+                return False, i, "unreadable_record"
             h = r.get("hash")
             body = {k: v for k, v in r.items() if k != "hash"}
             if r.get("seq") != i:

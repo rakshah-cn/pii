@@ -2,7 +2,8 @@
 so span positions found on the normalised text are valid on the original too."""
 import unicodedata
 
-_ZW = set("​‌‍⁠﻿")
+_ZW = set("\u200b\u200c\u200d\u2060\ufeff"
+          "\u00ad\u061c\u180e\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")     # zero-width, soft hyphen, Arabic letter mark, direction marks / embeddings / isolates
 
 
 def normalise(text: str) -> str:

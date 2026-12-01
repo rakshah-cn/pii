@@ -304,6 +304,127 @@ def test_another_borrowers_longer_name_is_not_deleted_and_the_request_is_partial
     assert out["status"] == "PARTIAL" and any(u["id"] == "LX-OTHER" and u["reason"] == "raw_name_embedded" for u in out["record"]["unresolved"]), out["record"]["unresolved"]
 
 
+def test_an_unregistered_copy_holding_only_an_email_upi_or_lowercase_pan_is_deleted_not_just_flagged():
+    """1 Dec audit: these identifiers were classed as weak 'single names' by the sealed matcher, so Layer 6 left such a copy in place (PARTIAL) instead of erasing it."""
+    root, vault, reg, audit, app, truth = _setup()
+    b = "B0004"
+    for label, raw in (("EMAIL", "b0004.private@example.com"), ("UPI", "b0004pay@okhdfcbank"), ("PAN", "zzzpa9999q")):
+        vault.put(truth["borrowers"][b]["conversations"][0], label, raw, borrower_id=b, purpose="service")
+    st = adapters.JsonlStore(os.path.join(root, "logs.jsonl"), "logs", "logs")
+    planted = {"LE1": "DEBUG saved contact B0004.Private@Example.com for the mailer", "LE2": "refund queued to b0004pay@okhdfcbank", "LE3": "kyc check ZZZPA9999Q passed"}
+    for i, t in planted.items():
+        st.put({"id": i, "conversation_id": None, "text": t, "consent": {"purpose": "service"}})
+    st.put({"id": "LE-OTHER", "conversation_id": None, "text": "refund queued to someone.else@okhdfcbank", "consent": {"purpose": "service"}})
+    erase(app, _req(b))
+    left = present(root)["logs"]
+    assert not any(i in left for i in planted), [i for i in planted if i in left]
+    assert "LE-OTHER" in left, "another person's identifier is not a copy"
+
+
+def test_a_conversation_id_is_matched_as_a_whole_id_never_as_a_piece_of_another_word():
+    """1 Dec audit: the sweeps looked for each conversation id as a plain substring of the record's JSON, so erasing the borrower of 'c_B0004_1' also deleted a stranger's record that
+    contained 'c_B0004_19' or 'xc_B0004_1'  (and the status still said ERASED_VERIFIED)."""
+    root, vault, reg, audit, app, truth = _setup()
+    c = truth["borrowers"]["B0004"]["conversations"][0]
+    st = adapters.JsonlStore(os.path.join(root, "logs.jsonl"), "logs", "logs")
+    st.put({"id": "L-OTHER", "conversation_id": "zz-" + c + "9", "text": f"unrelated note about case {c}9 and {c}0", "consent": {"purpose": "service"}})
+    st.put({"id": "L-OTHER2", "conversation_id": None, "text": f"mentions x{c} inside another token", "consent": {"purpose": "service"}})
+    st.put({"id": "L-OWN", "conversation_id": None, "text": f"see {c}. The customer rang back (ref {c}).", "consent": {"purpose": "service"}})      # a whole id next to punctuation IS this conversation
+    erase(app, _req("B0004"))
+    left = present(root)["logs"]
+    assert "L-OTHER" in left and "L-OTHER2" in left, "another person's records must survive"
+    assert "L-OWN" not in left, "a record that really names the conversation is still erased"
+
+
+def test_a_value_split_by_a_newline_or_a_tab_inside_a_record_is_still_found():
+    """1 Dec audit: the stores handed the vault json.dumps(record), where a newline is the two characters backslash-n, so '98450<newline>12345' and 'Name<tab>Surname' were invisible."""
+    root, vault, reg, audit, app, truth = _setup()
+    b = "B0004"
+    v = truth["borrowers"][b]["values"]
+    ph, name = v["phone"], v["name"]
+    st = adapters.JsonlStore(os.path.join(root, "logs.jsonl"), "logs", "logs")
+    plant = {"D1": f"transcript:\n[Customer]: call me on {ph[:5]}\n{ph[5:]}", "D2": f"agent note\n{ph}\nend", "D3": f'the customer said his name is "{name}" today', "D4": f"tab\tseparated\t{name.replace(' ', chr(9))}\tdone"}
+    for i, t in plant.items():
+        st.put({"id": i, "conversation_id": None, "text": t, "consent": {"purpose": "service"}})
+    erase(app, _req(b))
+    left = present(root)["logs"]
+    assert [i for i in plant if i in left] == [], [i for i in plant if i in left]
+
+
+def test_a_failure_after_the_key_is_destroyed_still_returns_a_status_and_a_record_instead_of_raising():
+    """1 Dec audit: registry.forget_borrower / registry.save (in shred) and audit.append (in the audit node) were not guarded, so an error there made erase() RAISE after the vault key was
+    already destroyed: no status, no audit record, nothing for a retry or an operator to read. Rule D6 is 'never crash'."""
+    root, vault, reg, audit, app, truth = _setup()
+    reg.forget_borrower = lambda b: (_ for _ in ()).throw(OSError("disk full"))
+    out = erase(app, _req("B0004"))                                           # must not raise
+    assert out["status"] == "NOT_ERASED" and out["record"]["escalate"] and "lineage" in (out["record"]["error"] or ""), out["record"]["error"]
+    assert out["record"]["vault"]["key_destroyed"] is True, "the record still tells the truth about the vault"
+    assert audit.verify_chain()[0], "and it was written to the chain"
+
+    root, vault, reg, audit, app, truth = _setup()
+    real = audit.append
+    def flaky(rec):
+        raise OSError("audit store down")
+    audit.append = flaky
+    out = erase(app, _req("B0004"))                                           # must not raise either
+    assert out["status"] == "NOT_ERASED" and out["record"]["error"] == "audit_write_failed" and out["record"]["audit_written"] is False and out["record"]["escalate"]
+    audit.append = real
+    again = erase(app, _req("B0004"))                                         # the retry (same request id): the vault job is complete, the proof is written now
+    assert again["record"].get("hash") and audit.verify_chain()[0], again["record"].get("error")
+
+
+def test_a_record_that_cannot_be_stored_does_not_poison_the_store_or_half_write_it():
+    """1 Dec audit: put() appended the row BEFORE writing, so one row json could not serialise stayed in memory and made every later write fail; and the file was truncated before it was
+    rewritten, so a failure in the middle left a half-written store."""
+    d = tempfile.mkdtemp(); path = os.path.join(d, "logs.jsonl")
+    st = adapters.JsonlStore(path, "logs", "logs")
+    st.put({"id": "A", "text": "one"}); st.put({"id": "B", "text": "two"})
+    before = open(path, encoding="utf-8").read()
+    try:
+        st.put({"id": "BAD", "text": "x", "consent": object()})                 # not JSON-serialisable
+        raise AssertionError("stored an unserialisable record")
+    except TypeError:
+        pass
+    assert [r["id"] for r in st.rows] == ["A", "B"] and open(path, encoding="utf-8").read() == before, "nothing changed, in memory or on disk"
+    st.put({"id": "C", "text": "three"})                                         # the next, valid write still works
+    assert [i for i, _, _ in st.records()] == ["A", "B", "C"] and not [f for f in os.listdir(d) if f.endswith(".tmp")], "and no temp file is left behind"
+    orig = os.replace
+    os.replace = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+    try:
+        try:
+            st.delete(["A"]); raise AssertionError("delete reported success")
+        except OSError:
+            pass
+    finally:
+        os.replace = orig
+    assert len(adapters.JsonlStore(path, "logs", "logs").rows) == 3 and len(st.rows) == 3, "a failed rewrite leaves the OLD file whole, and memory still agrees with it"
+
+
+def test_the_erasure_record_in_the_chain_is_signed_by_the_agent_and_cannot_be_rewritten_without_the_key():
+    """1 Dec audit: erasure records were unkeyed, so anyone who could append (or rewrite the file) could write a proof of erasure. The agent now signs its record (Ed25519, private key only
+    in the erasure process); the chain is verified with the PUBLIC key."""
+    from layer7_audit.signing import Signer, verify_log, verify_record
+    root = os.path.join(tempfile.mkdtemp(), "stores")
+    shutil.copytree(PRISTINE, root)
+    truth = json.load(open(os.path.join(root, "truth.json"), encoding="utf-8"))
+    vault, _ = get_vault(); mock_data.seed_vault(vault, truth)
+    reg = LineageRegistry.load(os.path.join(root, "registry.json"))
+    audit = AuditLog(os.path.join(root, "audit_log.jsonl"), key=b"t" * 32)
+    sg = Signer.generate()
+    app = build_agent(root, vault, reg, audit, signer=sg)
+    out = erase(app, _req("B0004"))
+    rec = audit.records()[-1]
+    assert rec["type"] == "erasure" and rec["sig_key"] == sg.key_id and verify_record(rec, sg.public_b64) == "valid", out["status"]
+    assert verify_log(audit, sg.public_b64) == (True, None, "erasure_records_signed")
+    lines = [json.loads(l) for l in open(audit.path, encoding="utf-8")]
+    lines[-1]["status"] = "ERASED_VERIFIED" if lines[-1]["status"] != "ERASED_VERIFIED" else "NOT_ERASED"         # someone edits the outcome ...
+    from layer7_audit.test_audit import _rehash
+    open(audit.path, "w", encoding="utf-8").write("\n".join(json.dumps(l) for l in lines) + "\n"); _rehash(audit.path)       # ... and recomputes every hash
+    assert audit.verify_chain()[0] and verify_log(audit, sg.public_b64)[2] == "invalid_erasure_signature"
+    unsigned = build_agent(root, vault, reg, audit, signer=None)                                                  # an agent built without a signer writes an UNSIGNED record, which verify_log refuses
+    erase(unsigned, _req("B0005")); assert verify_log(audit, sg.public_b64)[1] is not None
+
+
 if __name__ == "__main__":
     n = 0
     for k, v in sorted(globals().items()):

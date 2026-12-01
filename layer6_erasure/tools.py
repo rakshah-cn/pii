@@ -6,9 +6,20 @@ Evidence kinds:  registry | conversation | derivative | raw_strong | raw_address
                  raw_name_corroborated | raw_name_ambiguous | raw_name_embedded | embedding_probe | embedding_probe_text
 Strength:        certain (delete) | probabilistic (delete, flagged in audit) | ambiguous (never auto-deleted)
 """
+import re
+
 from .embed import embed
 
 CONV_KEYS = ("conversation_id", "conv", "conversation", "session_id")
+
+
+def conv_pattern(convs):
+    """A compiled search for any of these conversation ids as a WHOLE id: not inside a longer word or id ('c1' is not in 'c12', 'xc1' or 'abc-1'). Empty ids are dropped (an empty string is
+    'in' every text). None when there is nothing to look for. Before (1 Dec audit) the sweeps used a plain substring test, and erasing one borrower deleted other people's records."""
+    ids = sorted({c for c in convs if isinstance(c, str) and c.strip()}, key=len, reverse=True)
+    if not ids:
+        return None
+    return re.compile(r"(?<![A-Za-z0-9_\-])(?:" + "|".join(re.escape(c) for c in ids) + r")(?![A-Za-z0-9_\-])")
 PARENT_KEYS = ("parent_chunk_id", "parent_id", "source_record_id", "source_id", "derived_from")
 T_HI, T_LO = 0.50, 0.30          # embedding-probe thresholds: tuned on the 10 PUBLIC requests only
 
@@ -38,6 +49,7 @@ class SealedScanner:
         rows = self._flat(adapters)
         kinds = self.vault.erasure_scan(borrower_id, [t for _, _, t in rows]) if rows else []
         unique = not self.registry.borrowers_sharing_name(borrower_id)
+        conv_re = conv_pattern(convs)
         out = []
         for (store, rid, text), k in zip(rows, kinds):
             if k == "strong":
@@ -48,7 +60,7 @@ class SealedScanner:
                 # NAME-ONLY matches are weak evidence: a one-word name ('Sanjay') is far too common, a
                 # full name may be shared, and a full name may be only the tail of a LONGER name ('A. Yadav' in
                 # 'Arjun A. Yadav' - another person). Delete only when something ties the record to THIS borrower.
-                if any(c in text for c in convs):
+                if conv_re is not None and conv_re.search(text):
                     out.append(hit(store, rid, "raw_name_corroborated", "certain"))
                 elif k == "name_full" and unique:
                     out.append(hit(store, rid, "raw_name_unique", "certain"))
@@ -114,7 +126,7 @@ class SealedScanner:
 def registry_sweep(adapters, registry, borrower_id):
     known = registry.known_for(borrower_id)
     want = {"logs": set(known.get("log", [])), "vector_store": set(known.get("chunk", [])) | set(known.get("emb", [])),
-            "eval_sets": set(known.get("eval", []))}
+            "eval_sets": set(known.get("eval", [])), "calls": set(known.get("call", []))}
     out = []
     for a in adapters:
         w = want.get(a.name)
@@ -125,10 +137,10 @@ def registry_sweep(adapters, registry, borrower_id):
 
 def conversation_sweep(adapters, convs):
     out = []
-    cs = list(convs)
+    conv_re = conv_pattern(convs)
     for a in adapters:
         for rid, text, meta in a.records():
-            if any(meta.get(k) in convs for k in CONV_KEYS) or any(c in text for c in cs):
+            if any(isinstance(meta.get(k), str) and meta.get(k) in convs for k in CONV_KEYS) or (conv_re is not None and conv_re.search(text)):
                 out.append(hit(a.name, rid, "conversation", "certain"))
     return out
 

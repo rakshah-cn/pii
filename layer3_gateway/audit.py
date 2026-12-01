@@ -246,9 +246,11 @@ UTILITY_MAX_SHARE = 0.85
 UTILITY_MIN_LEN = 20
 
 
-def utility(tokenised_text, max_share=UTILITY_MAX_SHARE, min_len=UTILITY_MIN_LEN):
+def utility(tokenised_text, max_share=UTILITY_MAX_SHARE, min_len=UTILITY_MIN_LEN, ignore=()):
     """Check 4, measured on the TOKENISED text the LLM would receive: placeholder characters / all characters. Short messages (<= 20 chars, e.g. just a phone number)
-    are exempt. Returns {"share", "ok"}."""
+    are exempt. `ignore`: placeholders that were ALREADY in the incoming text (a transcript masked earlier): the guard exists to catch THIS gateway's detector eating a message, so the
+    caller's own placeholders are not counted - otherwise passing masked text back through would be refused for being 'too masked'. Returns {"share", "ok"}."""
     n = len(tokenised_text)
-    share = sum(len(m.group()) for m in TOKEN.finditer(tokenised_text)) / n if n else 0.0
+    ignore = set(ignore)
+    share = sum(len(m.group()) for m in TOKEN.finditer(tokenised_text) if m.group() not in ignore) / n if n else 0.0
     return {"share": round(share, 3), "ok": not (n > min_len and share > max_share), "length": n}

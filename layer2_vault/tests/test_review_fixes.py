@@ -1,7 +1,6 @@
 """One regression test per verified finding of the independent review of the modular vault (each bug was demonstrated first)."""
 import json
 import os
-import sqlite3
 import tempfile
 import threading
 

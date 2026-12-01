@@ -22,6 +22,7 @@ def wire(app_module=srv):
     client = SarvamClient(timeout=15.0)
     mgr = calls.CallManager(app_module, chat=chat, stt=client if client.configured else None, tts=client if client.configured else None)
     app_module.app.include_router(router.build(app_module, mgr))
+    app_module.ERASED_HOOKS.append(mgr.forget_session)                  # an erased borrower's call must not keep their raw speech in memory
     sid, tok, base = (os.environ.get(k) for k in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "PUBLIC_BASE_URL"))
     if sid and tok and base:
         # a phone call is not any console user: register it as its own audit actor (a runtime entry, the server file is not edited)
@@ -31,6 +32,16 @@ def wire(app_module=srv):
     if mgr.tts is not None:
         import threading
         threading.Thread(target=mgr.warm, daemon=True).start()  # speak the fixed lines once so the first call does not wait for them
+    def reaper():
+        import time
+        while True:
+            time.sleep(10)
+            try:
+                mgr.reap_idle()
+            except Exception:                                    # noqa: BLE001  (never let the reaper die)
+                pass
+    import threading as _t
+    _t.Thread(target=reaper, daemon=True).start()
     return mgr
 
 

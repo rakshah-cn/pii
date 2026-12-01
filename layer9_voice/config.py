@@ -35,20 +35,26 @@ DEFAULTS = {
                     "greeting": "Hello, this is a reminder call about your overdue loan instalment. Is this a good time to talk?",
                     "chat_greeting": "Hello, this is a reminder message about your overdue loan instalment. Is now a good time to chat?",
                     "repeat": "Sorry, I did not catch that. Could you say it again?",
-                    "goodbye": "Thank you for your time. Goodbye."},
+                    "goodbye": "Thank you for your time. Goodbye.",
+                    "nudge": "Are you still there? I am happy to wait.",
+                    "followup": "Is there anything else about this payment I can help you with?"},
         "Hindi": {"code": "hi-IN", "neutral": "वह",
                   "greeting": "नमस्ते, मैं आपके लोन की बकाया किस्त के बारे में फ़ोन कर रही हूँ। क्या अभी बात करने का सही समय है?",
                   "chat_greeting": "नमस्ते, यह आपके लोन की बकाया किस्त के बारे में एक रिमाइंडर संदेश है। क्या अभी बात कर सकते हैं?",
                   "repeat": "माफ़ कीजिए, मैं समझ नहीं पाई। क्या आप दोबारा बता सकते हैं?",
-                  "goodbye": "आपके समय के लिए धन्यवाद। अलविदा।"},
+                  "goodbye": "आपके समय के लिए धन्यवाद। अलविदा।",
+                  "nudge": "क्या आप अभी भी वहाँ हैं? मैं इंतज़ार कर रही हूँ।",
+                  "followup": "क्या इस भुगतान के बारे में मैं आपकी कोई और मदद कर सकती हूँ?"},
         "Marathi": {"code": "mr-IN", "neutral": "ते",
                     "greeting": "नमस्कार, मी तुमच्या कर्जाच्या थकीत हप्त्याबद्दल फोन करत आहे. आत्ता बोलायला योग्य वेळ आहे का?",
                     "chat_greeting": "नमस्कार, हा तुमच्या कर्जाच्या थकीत हप्त्याबद्दलचा स्मरणसंदेश आहे. आत्ता बोलू शकता का?",
                     "repeat": "माफ करा, मला समजले नाही. तुम्ही पुन्हा सांगाल का?",
-                    "goodbye": "तुमच्या वेळेबद्दल धन्यवाद. निरोप."},
+                    "goodbye": "तुमच्या वेळेबद्दल धन्यवाद. निरोप.",
+                    "nudge": "तुम्ही अजून आहात का? मी वाट पाहत आहे.",
+                    "followup": "या पेमेंटबद्दल मी तुमची आणखी काही मदत करू शकते का?"},
     },
     "bot": {
-        "job": "Your ONLY job: find out whether the customer intends to pay, how much and by when. If they dispute the amount, say you have the wrong person, or ask for a call back, note it and agree.",
+        "job": "Your ONLY job: find out whether the customer intends to pay, how much and by when, and help them get there, one question at a time. If they commit, confirm the amount and date once, then ask how they plan to pay (for example UPI or the payment link) and whether anything could stop them. If they struggle, be kind and ask which amount and date would be possible. If they dispute the amount, say you will note it and ask what they disagree with. If they say you have the wrong person, apologise and confirm. If they ask for a call back, ask what time suits them.",
         "extra_rules": "",
     },
     "limits": {
@@ -57,9 +63,12 @@ DEFAULTS = {
         "max_phone_turns": 12,           # a phone call hangs up after this many answers
         "max_silent_answers": 3,         # ...or after this many empty answers in a row
         "max_audio_seconds": 25,         # the browser microphone stops by itself after this long (Sarvam accepts 30)
+        "idle_nudge_seconds": 30,        # no answer for this long: the bot asks "are you still there?"
+        "idle_end_seconds": 60,          # no answer for this long: the conversation is closed and the disposition is generated
+        "idle_reaper_grace_seconds": 30, # a conversation nobody is watching (tab closed) is closed this long after idle_end_seconds
     },
 }
-LINE_KEYS = ("greeting", "chat_greeting", "repeat", "goodbye", "neutral")
+LINE_KEYS = ("greeting", "chat_greeting", "repeat", "goodbye", "nudge", "followup", "neutral")
 _LOCK = threading.RLock()
 _CACHE = {"mtime": None, "path": None, "cfg": None, "errors": [], "source": "defaults"}
 
@@ -68,7 +77,7 @@ def _merge(base, over):
     out = copy.deepcopy(base)
     for k, v in (over or {}).items():
         if k == "languages" and isinstance(v, dict):
-            out["languages"] = copy.deepcopy(v)                      # the languages table is replaced as a whole: removing one is a real edit
+            out["languages"] = {n: {**copy.deepcopy(base.get("languages", {}).get(n, {})), **(L if isinstance(L, dict) else {})} for n, L in v.items()}    # the set of languages is replaced as a whole (removing one is a real edit); a known language missing a newer line keeps the default for it
         elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
         else:
@@ -82,6 +91,9 @@ def validate(cfg):
     if not isinstance(cfg, dict):
         return ["config must be an object"]
     m = cfg.get("models", {})
+    if not isinstance(m, dict):                                                  # a hand-edited file of the wrong shape is a problem to report, never an exception (1 Dec audit)
+        e.append("models: must be an object")
+        m = {}
     for k in ("bot", "disposition", "stt_model", "tts_model", "tts_speaker"):
         if not isinstance(m.get(k), str) or not re.fullmatch(r"[A-Za-z0-9._:\-]{1,64}", m.get(k) or ""):
             e.append(f"models.{k}: letters, digits and . _ : - only (1-64 characters)")
@@ -110,12 +122,15 @@ def validate(cfg):
                 v = L.get(k)
                 if not isinstance(v, str) or not v.strip() or len(v) > (300 if k != "neutral" else 20):
                     e.append(f"languages.{name}.{k}: required text, at most {300 if k != 'neutral' else 20} characters")
-            for k in ("greeting", "chat_greeting", "repeat", "goodbye"):
+            for k in ("greeting", "chat_greeting", "repeat", "goodbye", "nudge", "followup"):
                 if "<" in str(L.get(k, "")) and re.search(r"<[A-Z_]+_\d+>", str(L.get(k, ""))):
                     e.append(f"languages.{name}.{k}: must not contain a <TOKEN> placeholder")
         if len(set(codes)) != len(codes):
             e.append("languages: two languages share the same code")
     b = cfg.get("bot", {})
+    if not isinstance(b, dict):
+        e.append("bot: must be an object")
+        b = {}
     if not isinstance(b.get("job"), str) or not 20 <= len(b["job"].strip()) <= 1500:
         e.append("bot.job: 20-1500 characters")
     if not isinstance(b.get("extra_rules", ""), str) or len(b.get("extra_rules", "")) > 1500:
@@ -123,10 +138,15 @@ def validate(cfg):
     if re.search(r"<[A-Z_]+_\d+>", str(b.get("job", "")) + str(b.get("extra_rules", ""))):
         e.append("bot: the prompt must not contain a <TOKEN> placeholder")
     li = cfg.get("limits", {})
-    for k, (lo, hi, kind) in {"history_messages": (2, 40, int), "tts_hedge_seconds": (0.5, 10, float), "max_phone_turns": (1, 30, int), "max_silent_answers": (1, 10, int), "max_audio_seconds": (3, 30, int)}.items():
+    if not isinstance(li, dict):
+        e.append("limits: must be an object")
+        li = {}
+    for k, (lo, hi, kind) in {"history_messages": (2, 40, int), "tts_hedge_seconds": (0.5, 10, float), "max_phone_turns": (1, 30, int), "max_silent_answers": (1, 10, int), "max_audio_seconds": (3, 30, int), "idle_nudge_seconds": (5, 300, int), "idle_end_seconds": (10, 900, int), "idle_reaper_grace_seconds": (0, 600, int)}.items():
         v = li.get(k)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi or (kind is int and int(v) != v):
             e.append(f"limits.{k}: a {'whole ' if kind is int else ''}number from {lo} to {hi}")
+    if not e and li.get("idle_nudge_seconds", 0) >= li.get("idle_end_seconds", 1):
+        e.append("limits.idle_nudge_seconds: must be shorter than idle_end_seconds")
     return e
 
 
@@ -240,7 +260,7 @@ def line(language_name, kind):
 
 def fixed_lines():
     """Every fixed line the bot can say (their speech is cached; they contain nothing about the customer)."""
-    return frozenset(L[k] for L in get()["languages"].values() for k in ("greeting", "chat_greeting", "repeat", "goodbye"))
+    return frozenset(L[k] for L in get()["languages"].values() for k in ("greeting", "chat_greeting", "repeat", "goodbye", "nudge", "followup"))
 
 
 def limits():

@@ -13,13 +13,13 @@ import threading
 import time
 
 EVENTS = ("L3_STARTED", "L1_DETECT_COMPLETE", "L2_TOKENISE_COMPLETE", "L3_AUDIT_PASSED", "L3_AUDIT_FAILED", "LLM_RESPONDED", "LEAK_PREVENTED", "L3_BLOCKED", "CONSENT_DENIED")
-_SAFE = re.compile(r"^[A-Za-z0-9_:.\-]{1,64}$")
+_SAFE = re.compile(r"[A-Za-z0-9_:.\-]{1,64}")          # used with fullmatch: '$' would also accept a string that ends in a newline
 
 
 def _safe_value(v):
     if isinstance(v, bool) or (isinstance(v, (int, float)) and abs(v) < 1e12):
         return v
-    if isinstance(v, str) and _SAFE.match(v):
+    if isinstance(v, str) and _SAFE.fullmatch(v):
         return v
     return None
 
@@ -44,6 +44,10 @@ class Layer7Sink:
         self.log = audit_log
 
     def __call__(self, records):
+        many = getattr(self.log, "append_many", None)          # PgAuditLog writes all events of a request in ONE transaction
+        if many is not None:
+            many(list(records))
+            return
         for r in records:
             self.log.append(r)
 
@@ -65,7 +69,7 @@ class Events:
         return hmac.new(self._key, str(borrower_id).encode(), hashlib.sha256).hexdigest() if borrower_id is not None else None
 
     def begin(self, request_id, borrower_id, purpose):
-        return RequestEvents(self, request_id, self.borrower_hash(borrower_id), purpose if isinstance(purpose, str) and _SAFE.match(purpose) else None)
+        return RequestEvents(self, request_id, self.borrower_hash(borrower_id), purpose if isinstance(purpose, str) and _SAFE.fullmatch(purpose) else None)
 
 
 class RequestEvents:

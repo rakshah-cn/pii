@@ -12,7 +12,9 @@ import traceback
 from layer2_vault.compat import _ERASURE
 from layer2_vault.schemas.vault_schemas import EraseRequest
 from layer3_gateway import audit as au
+from layer3_gateway import memcheck
 from layer3_gateway import llm as llmmod
+from layer3_gateway.context import Ctx
 from layer3_gateway.events import MemorySink
 from layer3_gateway.graph import Gateway
 from layer3_gateway.test_gateway import Stub, llm_spy, sp
@@ -20,7 +22,6 @@ from layer3_gateway.vault_client import VaultClient
 
 
 def mk(**kw):
-    kw.setdefault("sweep_interval", None)
     kw.setdefault("detector", Stub())
     kw.setdefault("audit_detector", Stub())
     return Gateway(**kw)
@@ -136,7 +137,7 @@ def test_a_long_context_still_fits_the_vault_size_limit_so_other_processes_keep_
     long_turn = "बहुत" * 997                                                      # 3,988 Devanagari characters = 3 bytes each: six of them are ~72 KB, over the vault's 64 KB limit
     gw = mk(); vault_saved = []
     real = gw.vault.save_context
-    gw.vault.save_context = lambda cid, b, state: (vault_saved.append(json.dumps(state, ensure_ascii=False)), real(cid, b, state))[1]
+    gw.vault.save_context = lambda cid, b, state, **kw: (vault_saved.append(json.dumps(state, ensure_ascii=False)), real(cid, b, state, **kw))[1]
     for i in range(8):
         gw.handle("c1", "Customer", long_turn, borrower_id="A", purpose="collections", request_id=f"R-{i}")
     assert gw.context_stats["save_failed"] == 0 and gw.context_stats["saved"] == 8, dict(gw.context_stats)
@@ -144,36 +145,38 @@ def test_a_long_context_still_fits_the_vault_size_limit_so_other_processes_keep_
 
 
 # ============================================================ MEDIUM 5: an erased borrower's name parts stayed in gateway memory
-def _memory(gw):
-    return json.dumps([gw.history, {c: dict(n.parts) for c, n in gw.names.items()}, gw.name_tokens, [list(k) for k in gw.entity_tokens], [list(k) for k in gw.replies]], default=str).lower()
+def _memory(gw, *names):
+    """Where the gateway PROCESS still holds one of these strings (memcheck): the vault is a separate component and is not searched."""
+    return memcheck.find(gw, list(names))
 
 
 def test_after_an_erasure_the_next_message_leaves_no_name_parts_in_memory():
     t1, t2 = "Ramesh Kumar here", "Suresh Patil here"
     gw = mk(detector=ByText({t1: [sp(t1, "Ramesh Kumar", "PERSON", "model")], t2: [sp(t2, "Suresh Patil", "PERSON", "model")]}))
-    assert gw.handle("c1", "Customer", t1, borrower_id="A", purpose="collections")["status"] == "ok" and "ramesh" in _memory(gw)
+    assert gw.handle("c1", "Customer", t1, borrower_id="A", purpose="collections")["status"] == "ok" and not _memory(gw, "ramesh"), "never held by the process, only by the vault"
+    assert "ramesh" in json.dumps(gw.vault.load_context("c1", "A")[1]).lower(), "(positive control: it IS in the vault's context)"
     assert gw.vault.svc.deletion.erase(EraseRequest(job_id="J-1", borrower_id="A"), _ERASURE).status == "COMPLETED"
+    assert gw.vault.load_context("c1", "A") is None, "the erasure took the context with it: at once, no message needed"
     out = gw.handle("c1", "Customer", t2, borrower_id="A", purpose="collections")
     assert out["status"] == "blocked"
-    assert "ramesh" not in _memory(gw) and "suresh" not in _memory(gw), _memory(gw)
+    assert not _memory(gw, "ramesh", "suresh"), _memory(gw, "ramesh", "suresh")
 
 
-def test_a_vault_that_refuses_a_borrower_makes_the_gateway_forget_that_borrower_even_without_shared_context():
+def test_a_vault_that_refuses_a_borrower_blocks_the_message_and_nothing_is_held_even_without_conversation_memory():
     t1, t2 = "Ramesh Kumar here", "Suresh Patil here"
     gw = mk(detector=ByText({t1: [sp(t1, "Ramesh Kumar", "PERSON", "model")], t2: [sp(t2, "Suresh Patil", "PERSON", "model")]}), shared_context=False)
     gw.handle("c1", "Customer", t1, borrower_id="A", purpose="collections")
     gw.vault.svc.deletion.erase(EraseRequest(job_id="J-1", borrower_id="A"), _ERASURE)
     assert gw.handle("c1", "Customer", t2, borrower_id="A", purpose="collections")["status"] == "blocked"
-    assert "ramesh" not in _memory(gw) and "suresh" not in _memory(gw), _memory(gw)
+    assert not _memory(gw, "ramesh", "suresh"), _memory(gw, "ramesh", "suresh")
 
 
-def test_memory_made_by_a_blocked_message_is_still_covered_by_the_idle_ttl():
-    now = [1000.0]; t1 = "Ramesh Kumar here"
-    gw = mk(detector=ByText({t1: [sp(t1, "Ramesh Kumar", "PERSON", "model")]}), clock=lambda: now[0], history_ttl=900, audit_detector=Stub(boom=RuntimeError("audit down")))
-    assert gw.handle("c9", "Customer", t1, borrower_id="A", purpose="collections")["status"] == "blocked"       # blocked AFTER detection already stored the name
-    assert "ramesh" in _memory(gw)
-    now[0] += 901; gw.purge_idle()
-    assert "ramesh" not in _memory(gw), "no TTL clock was ever started for this conversation"
+def test_memory_made_by_a_blocked_message_goes_to_the_vault_where_the_ttl_covers_it_not_to_the_process():
+    t1 = "Ramesh Kumar here"
+    gw = mk(detector=ByText({t1: [sp(t1, "Ramesh Kumar", "PERSON", "model")]}), audit_detector=Stub(boom=RuntimeError("audit down")))
+    assert gw.handle("c9", "Customer", t1, borrower_id="A", purpose="collections")["status"] == "blocked"       # blocked AFTER detection already learned the name
+    assert not _memory(gw, "ramesh"), "the process keeps nothing, however the request ended"
+    ver, state = gw.vault.load_context("c9", "A"); assert "ramesh" in state["names"] and state["n"] == 1, "the vault has it (expires with the TTL, goes with the erasure)"
 
 
 # ============================================================ MEDIUM 6: exceptions escaped instead of blocking
@@ -231,6 +234,8 @@ class SlowVault(VaultClient):
 
 
 def test_two_concurrent_messages_of_one_conversation_never_swap_each_others_tokens():
+    """Review finding (a name was rehydrated as a phone number). Each request now works on its OWN copy of the conversation context, so nothing can be swapped; the price is that a message
+    that overlaps another one in time does not yet see the other's name ('Kumar' gets its own token, not the one of 'Ramesh Kumar'): what each answer says must still be right."""
     ta, tb = "Ramesh Kumar speaking", "Kumar called from 98450 12345"
     gw = mk(detector=ByText({ta: [sp(ta, "Ramesh Kumar", "PERSON")], tb: [sp(tb, "Kumar", "PERSON"), sp(tb, "98450 12345", "PHONE")]}), vault=SlowVault(0.4))
     res = {}
@@ -238,8 +243,11 @@ def test_two_concurrent_messages_of_one_conversation_never_swap_each_others_toke
     b = threading.Thread(target=lambda: res.__setitem__("b", gw.handle("c1", "Customer", tb, borrower_id="A", purpose="collections", internal=True)))
     a.start(); time.sleep(0.15); b.start(); a.join(); b.join()
     assert res["a"]["status"] == res["b"]["status"] == "ok"
-    assert res["b"]["masked_text"].count("<PHONE_1>") == 1 and res["b"]["masked_text"].startswith("<PERSON_1> called"), res["b"]["masked_text"]
+    assert res["b"]["masked_text"].count("<PHONE_1>") == 1 and res["b"]["masked_text"].endswith("called from <PHONE_1>"), res["b"]["masked_text"]
     assert "<PHONE_1>" not in res["a"]["masked_text"], res["a"]["masked_text"]
+    assert "Kumar" in res["b"]["reply"] and "98450 12345" in res["b"]["reply"] and "98450" not in res["a"]["reply"], (res["a"]["reply"], res["b"]["reply"])
+    ver, state = gw.vault.load_context("c1", "A")
+    assert state["n"] == 2 and sorted(t["text"] for t in state["history"]) == sorted([ta, tb]), "both turns survived the overlapping saves (merged, not overwritten)"
 
 
 # ============================================================ LOW 9: free text in an identifier reached the events, the store and the audit chain
@@ -306,6 +314,88 @@ def test_a_number_repeated_in_pieces_is_joined_to_the_token_it_already_has_inste
     assert "<PHONE_1>" in a["masked_text"] and "<PHONE_2>" in b["masked_text"] and c["masked_text"] == "<PHONE_1>", (a["masked_text"], b["masked_text"], c["masked_text"])
     assert "9845012345" in c["reply"], "the borrower's reply to the last piece carries the whole number"
     assert not any(re.search(r"\d{4}|nine|zero", s.lower()) for s in seen), seen
+
+
+# ============================================================ found by the 1 Dec 2026 audit
+def _words(n):
+    """n distinct capitalised letter-only words ('Aaaaa', 'Aaaab', ...): stand-ins for names a detector might keep finding."""
+    out = []
+    for i in range(n):
+        s, k = "", i
+        for _ in range(5):
+            s, k = chr(97 + k % 26) + s, k // 26
+        out.append(s.capitalize())
+    return out
+
+
+class NameWords:
+    """Detector stand-in: every capitalised word of the newest turn is a NAME."""
+    def detect_calls(self, calls):
+        t = calls[0][-1]["text"]
+        return [[[] for _ in calls[0][:-1]] + [[{"label": "NAME", "start": m.start(), "end": m.end(), "source": "model"} for m in re.finditer(r"\b[A-Z][a-z]{4}\b", t)]]]
+
+
+def test_the_context_has_an_upper_bound_so_a_long_conversation_of_new_names_never_gets_blocked():
+    """A conversation that kept meeting new names grew the context past the vault's 64 KiB limit; the save then failed and every later message that added a name was BLOCKED
+    ('context_save_failed') until five idle minutes had passed. Names, name tokens and number records are now bounded like the turns and replies are."""
+    from layer2_vault.services.context_service import MAX_BYTES
+    from layer3_gateway.context import fit
+    state = {"v": 1, "n": 9, "history": [{"speaker": "Customer", "text": "hello"}], "replies": [], "entities": [],
+             "names": {w.casefold(): w for w in _words(6000)}, "name_tokens": {w.casefold(): f"<NAME_{i}>" for i, w in enumerate(_words(6000))}}
+    snap, trimmed = fit(Ctx(state).to_state(), MAX_BYTES - 1024)
+    assert trimmed or len(json.dumps(snap, ensure_ascii=False).encode()) <= MAX_BYTES - 1024
+    assert len(json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode()) <= MAX_BYTES - 1024, "the snapshot must fit what the vault accepts"
+    gw = mk(detector=NameWords(), llm=lambda m: "ok")
+    words = _words(3000)
+    for i in range(100):
+        text = "the customer then said that he was also speaking about " + " ".join(words[i * 30:(i + 1) * 30]) + " and nobody else at all today in this long call"
+        r = gw.process(req(text, rid=f"R{i}"))
+        assert r["status"] == "success", (i, r.get("reason"))
+    assert gw.context_stats["save_failed"] == 0, dict(gw.context_stats)
+
+
+def test_stale_number_records_are_not_carried_in_the_context_forever():
+    from layer3_gateway.context import HISTORY_TURNS
+    state = {"v": 1, "n": 50, "history": [], "names": {}, "name_tokens": {}, "replies": [],
+             "entities": [["old", {"token": "<PHONE_1>", "turn": 3, "joined": None, "pieces": ["1"]}], ["new", {"token": "<PHONE_2>", "turn": 50 - HISTORY_TURNS, "joined": None, "pieces": ["2"]}]]}
+    assert [k for k, _ in Ctx(state).to_state()["entities"]] == ["new"], "a number record older than the window can never be joined to again (the gateway ignores it): do not store it"
+
+
+def test_event_fields_use_the_whole_string_not_a_regex_that_lets_a_trailing_newline_through():
+    from layer3_gateway.events import Events, _safe_value
+    sink = MemorySink()
+    ev = Events(sink=sink).begin("r1", "B1", "service\n")
+    ev.add("L3_STARTED", reason="bad\n", ok="fine")
+    ev.flush()
+    assert sink.events[0]["purpose"] is None and "reason" not in sink.events[0] and sink.events[0]["ok"] == "fine"
+    assert _safe_value("x\n") is None and _safe_value("x") == "x"
+
+
+def test_a_failing_audit_sink_is_counted_and_shown_instead_of_being_lost_silently():
+    """In the default (non-strict) mode the message still goes through when the audit event cannot be written - but that loss must be visible to the caller and to an operator."""
+    from layer3_gateway.events import Events
+    def down(records):
+        raise RuntimeError("db down")
+    gw = mk(events=Events(sink=down), llm=lambda m: "ok")
+    r = gw.process(req("hello there", rid="R-A1"))
+    assert r["status"] == "success" and gw.audit_stats["sink_failed"] == 1, dict(gw.audit_stats)
+    d = gw.handle("c9", "Customer", "hello again", borrower_id="A", purpose="collections", request_id="R-A2")
+    assert "audit_event_not_written" in d["warnings"], d.get("warnings")
+    ok = mk(llm=lambda m: "ok"); ok.process(req("hello there", rid="R-A3"))
+    assert ok.audit_stats["sink_failed"] == 0 and ok.audit_stats["flushed"] == 1
+    strict = mk(events=Events(sink=down, strict=True), llm=lambda m: "ok")
+    assert strict.process(req("hello there", rid="R-A4"))["status"] == "blocked", "strict mode still blocks"
+
+
+def test_the_speaker_label_is_validated_like_every_other_identifier():
+    """`speaker` went into the context and the detector unchecked: a 3 MB label, or a non-string, was accepted."""
+    gw = mk(llm=lambda m: "ok")
+    for bad in ("S" * 3_000_000, {"a": 1}, 7, "line\nbreak", "", "x" * 65):
+        out = gw.process(req("hello there", rid="R-S1", speaker=bad))
+        assert out["status"] == "blocked" and out["reason"] == "invalid_request", (str(bad)[:20], out)
+    assert gw.process(req("hello there", rid="R-S2", speaker="Customer"))["status"] == "success"
+    assert gw.process(req("hello there", rid="R-S3", speaker="Agent"))["status"] == "success"
+    assert gw.remember_turn("c1", "x" * 65, "hello", borrower_id="A") is False
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ POLICY = {
     "logs": {"service": "allow", "collections": "allow", "compliance": "allow", "dispute": "allow"},
     "vector_store": {"service": "allow", "collections": "allow", "model_improvement": "explicit_consent"},
     "eval_sets": {"model_improvement": "explicit_consent"},      # 'service' data may NOT feed eval sets
+    "calls": {"service": "allow", "collections": "allow", "compliance": "allow", "dispute": "allow"},      # one record per finished voice / chat call (outcome + disposition; the masked turns are in logs)
 }
 
 
@@ -30,14 +31,16 @@ def decide(store, tag):
         return False, f"unknown_store:{store}"
     if tag is None:
         return False, "missing_consent_tag"
-    purpose = tag.get("purpose") if isinstance(tag, dict) else tag.purpose
+    purpose = tag.get("purpose") if isinstance(tag, dict) else getattr(tag, "purpose", None)
+    if not isinstance(purpose, str):                     # a list / None / number as a purpose is a 'no' (before: TypeError for an unhashable one)
+        return False, "invalid_purpose"
     purpose = ALIASES.get(purpose, purpose)
     rule = rules.get(purpose)
     if rule is None:
         return False, f"purpose_not_allowed:{purpose}->{store}"
     if rule == "explicit_consent":
-        cid = tag.get("consent_id") if isinstance(tag, dict) else tag.consent_id
-        ex = tag.get("explicit_consent") if isinstance(tag, dict) else tag.explicit_consent
+        cid = tag.get("consent_id") if isinstance(tag, dict) else getattr(tag, "consent_id", None)
+        ex = tag.get("explicit_consent") if isinstance(tag, dict) else getattr(tag, "explicit_consent", None)
         if not (cid and ex is True):               # `is True`: the string "false" or 1 is NOT consent
             return False, f"explicit_consent_required:{purpose}->{store}"
     return True, "ok"

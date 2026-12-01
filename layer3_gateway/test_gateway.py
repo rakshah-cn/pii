@@ -259,8 +259,10 @@ def test_name_memory_spans_the_whole_conversation_not_just_the_window():
     out = gw.handle("c", "Customer", "Yes this is Kumar speaking, tell me")
     assert out["masked_text"].startswith("Yes this is <PERSON_1> speaking"), out["masked_text"]   # same token as the full name
     assert gw.vault.tokens("c") == ["<PERSON_1>"], gw.vault.tokens("c")                         # no extra vault entry for the part
-    gw.forget("c")
-    assert "c" not in gw.names and "c" not in gw.history
+    from layer3_gateway import memcheck                                        # the name memory lives in the vault's encrypted context, not in this process
+    assert memcheck.find(gw, ["Ramesh", "Kumar"]) == [], "the gateway process holds no part of the name"
+    ver, state = gw.vault.load_context("c", None); assert "kumar" in state["names"], "it is in the vault, where the TTL and the erasure reach it"
+    assert gw.forget("c") is False, "kept for old callers: there is nothing in the process to forget"
 
 
 def test_rehydration_only_for_borrower_audience():
@@ -311,8 +313,9 @@ def test_real_detector_pieces_across_turns_integration():
     a = gw.handle("c", "Customer", "my number is nine eight four five")
     b = gw.handle("c", "Customer", "zero one two three four five")
     assert "nine" not in a["masked_text"] and "zero" not in b["masked_text"]
-    if gw.entity_tokens:
-        assert len({r["token"] for r in gw.entity_tokens.values()}) == len(gw.entity_tokens)
+    ver, state = gw.vault.load_context("c", None)
+    if state["entities"]:                                                      # the number-pieces memory is in the vault's context
+        assert len({rec["token"] for _, rec in state["entities"]}) == len(state["entities"])
 
 
 # ======================================================================= review-fix tests (coordinator items 7-10)

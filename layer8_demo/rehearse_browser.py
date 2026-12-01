@@ -168,6 +168,9 @@ def run(base, out, chrome, port=9333):
 
         # ---- 2. every screen, every role
         screens = js("SCREENS.map(s => ({id: s.id, grp: s.grp}))") or []
+        if isinstance(screens, dict):                    # the page script threw: say so, do not iterate over the error dict's keys
+            fails.append("could not read the screen list from the page: " + str(screens.get("__error__", screens))[:200])
+            screens = []
         for role in ROLES:
             js("asUser('%s')" % role)
             time.sleep(1.0)

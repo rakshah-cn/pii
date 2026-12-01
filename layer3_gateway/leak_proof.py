@@ -14,7 +14,6 @@ import contextlib
 import json
 import os
 import random
-import re
 import time
 
 from layer1_detection.detector import Detector

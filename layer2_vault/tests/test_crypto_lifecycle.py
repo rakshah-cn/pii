@@ -8,7 +8,7 @@ import threading
 from layer2_vault.config.settings import Settings
 from layer2_vault.core import encryption as enc
 from layer2_vault.core.errors import DecryptionError, KeyStateError, ValidationFailed, VaultDenied, VaultUnavailable
-from layer2_vault.core.master_key_provider import AwsKmsMasterKeyProvider, kms_context, seal_master_secret
+from layer2_vault.core.master_key_provider import AwsKmsMasterKeyProvider, seal_master_secret
 from layer2_vault.core.nonce import NonceSource
 from layer2_vault.database.connection import ConflictError
 from layer2_vault.schemas.vault_schemas import EraseRequest, RotateRequest

@@ -13,7 +13,7 @@ import traceback
 from layer2_vault.core.errors import VaultError
 from layer3_gateway import audit as au
 from layer3_gateway import llm as llmmod
-from layer3_gateway import router
+from layer3_gateway import memcheck, router
 from layer3_gateway.consent import ConsentGate
 from layer3_gateway.events import EVENTS, Events, Layer7Sink, MemorySink
 from layer3_gateway.graph import Gateway, http_status
@@ -27,7 +27,6 @@ TEXT = ("my number", "Thank you")                          # message wording: ma
 
 
 def mk(**kw):
-    kw.setdefault("sweep_interval", None)                      # no background TTL thread per test gateway (the sweeper has its own tests)
     kw.setdefault("detector", Stub([sp(T, "98450 12345", "PHONE")]))
     kw.setdefault("audit_detector", Stub())
     return Gateway(**kw)
@@ -148,7 +147,8 @@ def test_a_vault_that_fails_while_tokenising_leaves_no_half_built_conversation_s
     spans = [sp(t, "Ramesh Kumar", "PERSON"), sp(t, "98450 12345", "PHONE")]; spans[1].update(entity="e1", joined_value="98450 12345")
     gw = mk(detector=Stub(spans)); real = gw.vault.tokenize_batch; gw.vault.tokenize_batch = lambda *a, **k: (_ for _ in ()).throw(VaultError("down"))
     assert gw.handle("c", "C", t)["status"] == "blocked"
-    assert all(isinstance(v, str) for v in gw.name_tokens.get("c", {}).values()) and not gw.entity_tokens, "no placeholder objects survive a failed batch"
+    ver, state = gw.vault.load_context("c", None)                                  # what the failed request saved: the turn, but no half-built token references
+    assert all(isinstance(v, str) for v in state["name_tokens"].values()) and not state["entities"], "no placeholder objects survive a failed batch"
     gw.vault.tokenize_batch = real; ok = gw.handle("c", "C", t)
     assert ok["status"] == "ok" and "Ramesh" not in ok["masked_text"] and "98450" not in ok["masked_text"]
 
@@ -345,10 +345,12 @@ def test_a_retried_request_gets_the_same_reply_without_calling_the_llm_again():
     seen, llm = llm_spy(); gw = mk(llm=llm)
     a, b = gw.process(REQ), gw.process(REQ)
     assert len(seen) == 1 and a["borrower_reply"] == b["borrower_reply"] and a["log_entry"] == b["log_entry"] and b["status"] == "success"
-    assert len(gw.history["C-999"]) == 1, "the replay did not add the message to the conversation history a second time"
+    ver, state = gw.vault.load_context("C-999", "B-777")
+    assert len(state["history"]) == 1, "the replay did not add the message to the conversation history a second time"
     assert [e["outcome"] for e in events_of(gw) if e["event"] == "LLM_RESPONDED"] == ["ok", "replayed"]
     assert len([x for x in gw.log if "reply_masked" in x]) == 1, "and did not write a second log entry"
-    no_raw(list(gw.replies.values()), gw.log)                                       # the cache holds tokenised text only
+    no_raw([r[2] for r in state["replies"]], gw.log)                                # the stored replies are tokenised text only
+    assert memcheck.find(gw, ["98450", "Thank you"]) == [], "the retry cache is in the vault, not in the process (the masked log holds only placeholders)"
 
 
 def test_only_a_successful_answer_is_cached_and_a_different_message_is_not_replayed():
@@ -358,16 +360,18 @@ def test_only_a_successful_answer_is_cached_and_a_different_message_is_not_repla
         if len(calls) == 1: raise RuntimeError("api down")
         return "ok " + m
     gw = mk(llm=flaky)
-    assert gw.process(REQ)["status"] == "blocked" and not gw.replies
+    assert gw.process(REQ)["status"] == "blocked" and not gw.vault.load_context("C-999", "B-777")[1]["replies"]
     assert gw.process(REQ)["status"] == "success" and len(calls) == 2, "the failed attempt was not cached: the retry really called the LLM"
-    t2 = "my number is 98450 99999"; other = mk(detector=Stub([sp(t2, "98450 99999", "PHONE")]), llm=lambda m: "x"); other.replies.update({("REQ-101", "C-999", "different"): "stale"})
+    t2 = "my number is 98450 99999"; other = mk(detector=Stub([sp(t2, "98450 99999", "PHONE")]), llm=lambda m: "x")
+    other.vault.save_context("C-999", "B-777", {"v": 1, "n": 0, "history": [], "names": {}, "name_tokens": {}, "entities": [], "replies": [["REQ-101", "different", "stale"]]})
     assert other.process({**REQ, "text": t2})["borrower_reply"] != "stale"
 
 
 def test_the_retry_cache_is_bounded():
-    gw = mk(llm=lambda m: "ok")
-    for i in range(1100): gw.handle("c", "C", "hello there", request_id=f"R{i}")
-    assert len(gw.replies) <= 1000
+    gw = mk(detector=Stub(), llm=lambda m: "ok")
+    for i in range(60): gw.handle("c", "C", "hello there", request_id=f"R{i}")
+    ver, state = gw.vault.load_context("c", None)
+    assert len(state["replies"]) == 8 and state["replies"][-1][0] == "R59" and state["n"] == 60 and len(state["history"]) == 6
 
 
 def test_layer1_model_cache_grows_without_bound_even_with_use_cache_false_and_the_gateway_bounds_it():
@@ -448,23 +452,35 @@ def test_the_context_is_encrypted_in_the_vault_and_erased_with_the_borrower():
     other = mk(vault=gw.vault); assert other.handle("c", "C", "hello", borrower_id="b1")["status"] in ("ok", "blocked")      # an erased borrower never crashes a gateway
 
 
-def test_a_failing_context_store_never_blocks_or_leaks_and_is_counted():
-    class NoCtx(VaultClient):
+def test_a_failing_context_store_blocks_the_message_and_is_counted_never_leaks():
+    """No local memory to fall back on any more: if the context cannot be READ the message is blocked (a name said earlier or the first half of a number could not be masked);
+    if it cannot be SAVED the answer is withheld (the next message depends on what was stored)."""
+    class NoRead(VaultClient):
         def load_context(self, *a, **k): raise RuntimeError("context store down")
+    seen, llm = llm_spy(); gw = mk(vault=NoRead(master_key=bytes(range(32))), llm=llm)
+    out = gw.handle("c", "C", T, borrower_id="b1", purpose="collections", internal=True)
+    assert out["status"] == "blocked" and out["reason"] == "context_unavailable" and not seen and gw.context_stats["load_failed"] == 1
+    assert out.get("reply", "") == "" and gw.process({**REQ, "text": T})["http_status"] == 503
+    class NoWrite(VaultClient):
         def save_context(self, *a, **k): raise RuntimeError("context store down")
-    gw = mk(vault=NoCtx(master_key=bytes(range(32)))); out = gw.handle("c", "C", T, borrower_id="b1", purpose="collections")
-    assert out["status"] == "ok" and "98450" not in out["masked_text"] and gw.context_stats["load_failed"] == 1 and gw.context_stats["save_failed"] == 1
+    seen, llm = llm_spy(); gw = mk(vault=NoWrite(master_key=bytes(range(32))), llm=llm)
+    out = gw.handle("c", "C", T, borrower_id="b1", purpose="collections", internal=True)
+    assert out["status"] == "blocked" and out["reason"] == "context_save_failed" and out["reply"] == "" and out["log_entry"] == "" and gw.context_stats["save_failed"] == 1
+    assert "98450" not in json.dumps(seen) and "L3_BLOCKED" in [e["event"] for e in events_of(gw)]
+    assert gw.process(REQ)["http_status"] == 503 and gw.process(REQ)["reason"] == "context_save_failed"
 
 
 def test_gateway_history_is_bounded_and_the_turn_count_keeps_counting():
     gw = mk(detector=Stub())
     for i in range(40): gw.handle("c", "C", f"hello {i}", borrower_id="b1", purpose="collections")
-    assert len(gw.history["c"]) <= 6 and gw.turns["c"] == 40
+    ver, state = gw.vault.load_context("c", "b1")
+    assert len(state["history"]) <= 6 and state["n"] == 40 and ver == 40
 
 
 def test_a_replayed_request_does_not_advance_the_shared_context():
-    gw = mk(); gw.process(REQ); v1 = gw.ctx_version["C-999"]; gw.process(REQ)
-    assert gw.ctx_version["C-999"] == v1 and gw.turns["C-999"] == 1
+    gw = mk(); gw.process(REQ); v1 = gw.vault.load_context("C-999", "B-777")[0]; gw.process(REQ)
+    ver, state = gw.vault.load_context("C-999", "B-777")
+    assert ver == v1 and state["n"] == 1
 
 
 # ---------------------------------------------------------------- spoken-number tripwire: variants, fuzzy matching, homophones, amounts
@@ -524,83 +540,100 @@ class Clk:
     def __call__(self): return self.t
 
 
-def memory_dump(gw):
-    """Everything the gateway process holds that could contain what people said."""
-    return json.dumps({"history": gw.history, "names": {c: n.parts for c, n in gw.names.items()}, "name_tokens": gw.name_tokens, "entities": [[list(k), v] for k, v in gw.entity_tokens.items()],
-                       "replies": [[list(k), v] for k, v in gw.replies.items()], "turns": gw.turns, "owner": gw.owner_of, "seen": gw.last_seen, "ctx": gw.ctx_version}, default=str)
+def held(gw, *raws):
+    """Where, if anywhere, the gateway PROCESS still holds one of these strings (see layer3_gateway.memcheck). The vault is a separate component and is not searched."""
+    return memcheck.find(gw, list(raws))
 
 
 def say(gw, cid, borrower, raw, **kw):
     return gw.handle(cid, "Customer", f"my number is {raw}", borrower_id=borrower, purpose="collections", **kw)
 
 
-def test_idle_conversations_are_dropped_after_15_minutes_and_active_ones_stay():
-    clk = Clk(); gw = mk(detector=PhoneRegex(), clock=clk)
-    say(gw, "c1", "b1", "11111 22222"); say(gw, "c2", "b2", "33333 44444")
-    clk.t += 14 * 60; assert gw.purge_idle() == 0
-    say(gw, "c2", "b2", "33333 44444", request_id="again")                      # c2 stays active
-    clk.t += 2 * 60                                                             # c1 has now been idle 16 minutes, c2 only 2
-    assert gw.purge_idle() == 1
-    dump = memory_dump(gw); assert "11111" not in dump and "c1" not in gw.history and "c1" not in gw.turns and "c1" not in gw.owner_of
-    assert "33333" in dump and "c2" in gw.history, "the active conversation was not touched"
-    assert HISTORY_TTL_IS_15_MIN()
+def ctx_rows(v):
+    with v.svc.ctx.db.transaction() as tx:
+        return tx.query("SELECT borrower_id, conversation_id FROM vault_context")
 
 
-def HISTORY_TTL_IS_15_MIN():
-    import layer3_gateway.graph as G
-    return G.HISTORY_TTL == 900.0
+def test_the_gateway_process_holds_nothing_after_a_message_the_vault_holds_it_encrypted():
+    v = VaultClient(); gw = mk(detector=PhoneRegex(), vault=v)
+    say(gw, "c1", "b1", "11111 22222"); say(gw, "c1", "b1", "33333 44444", request_id="R2")
+    assert held(gw, "11111", "22222", "33333", "44444") == [], held(gw, "11111", "33333")
+    assert [vars(gw)[k] for k in vars(gw) if k in ("history", "names", "entity_tokens", "name_tokens", "replies", "turns", "owner_of", "ctx_version")] == [], "none of the old per-conversation dicts exists"
+    ver, state = v.load_context("c1", "b1")
+    assert [t["text"] for t in state["history"]] == ["my number is 11111 22222", "my number is 33333 44444"], "positive control: the context really is in the vault"
+    assert gw.last_seen == {} and gw.forget("c1") is False and gw.forget_borrower("b1") == 0 and gw.purge_idle() == 0, "the old hooks are harmless no-ops"
 
 
-def test_the_lazy_sweep_enforces_the_ttl_on_the_next_message_even_without_the_thread():
-    clk = Clk(); gw = mk(detector=PhoneRegex(), clock=clk)
-    say(gw, "c1", "b1", "11111 22222"); clk.t += 20 * 60
-    say(gw, "c9", "b9", "55555 66666")                                          # any later message triggers the sweep
-    assert "11111" not in memory_dump(gw) and "c1" not in gw.history
-
-
-def test_the_background_sweeper_enforces_the_ttl_with_no_traffic_and_never_keeps_a_gateway_alive():
-    import gc, threading
-    before = set(threading.enumerate()); gw = mk(detector=PhoneRegex(), history_ttl=0.1, sweep_interval=0.05)
-    new = [t for t in threading.enumerate() if t not in before and t.name == "gateway-ttl-sweeper"]; assert len(new) == 1 and new[0].daemon
-    say(gw, "c1", "b1", "11111 22222"); assert "11111" in memory_dump(gw)
-    time.sleep(0.6); assert "11111" not in memory_dump(gw), "dropped without any further call"
-    del gw; gc.collect(); new[0].join(timeout=2); assert not new[0].is_alive(), "the sweeper holds only a weak reference: it exits when its gateway is gone"
-
-
-def test_a_vault_confirmed_erasure_flushes_every_conversation_of_that_borrower_and_remembers_nothing_new():
+def test_a_vault_confirmed_erasure_leaves_nothing_in_any_gateway_at_once_without_waiting_for_another_message():
     v = VaultClient(); a = mk(detector=PhoneRegex(), vault=v); b = mk(detector=PhoneRegex(), vault=v)
     say(a, "c1", "b1", "11111 22222"); say(a, "c2", "b1", "11111 99999"); say(a, "c3", "b2", "33333 44444"); say(b, "c1", "b1", "11111 22222", request_id="on-b")
-    assert "11111" in memory_dump(a) and "11111" in memory_dump(b)
+    assert len(ctx_rows(v)) == 3
     assert v.destroy_borrower("b1")["key_destroyed"]                              # Layer 6 / the vault erases the borrower
-    out = say(a, "c1", "b1", "77777 88888")                                       # the next message for that borrower reaches process A ...
+    for gw in (a, b):                                                              # NOTHING more is needed: no next message, no timer, no hook call
+        assert held(gw, "11111", "99999") == [], held(gw, "11111", "99999")
+    assert [(r["borrower_id"], r["conversation_id"]) for r in ctx_rows(v)] == [("b2", "c3")], "the erasure removed b1's contexts; another borrower's is untouched"
+    out = say(a, "c1", "b1", "77777 88888")                                       # a later message for the erased borrower
     assert out["status"] == "blocked", "an erased borrower's PII cannot be tokenised"
-    dump = memory_dump(a); assert "11111" not in dump and "77777" not in dump and "c1" not in a.history and "c2" not in a.history, "A flushed both conversations and kept nothing of the new message"
-    assert "33333" in dump and "c3" in a.history, "another borrower is untouched"
-    say(b, "c1", "b1", "66666 55555"); assert "11111" not in memory_dump(b) and "66666" not in memory_dump(b), "... and the same on process B"
-    assert a.context_stats["erasure_flushed"] == 1 and not any("11111" in json.dumps(x) for x in a.log)
+    assert held(a, "77777", "88888") == [] and [(r["borrower_id"]) for r in ctx_rows(v)] == ["b2"], "and nothing of it was remembered anywhere"
+    assert a.context_stats["erased_seen"] >= 1 and not any("11111" in json.dumps(x) for x in a.log)
 
 
-def test_a_borrower_whose_erasure_is_pending_is_flushed_too():
+def test_a_borrower_whose_erasure_is_pending_is_refused_and_remembered_nowhere():
     v = VaultClient(); gw = mk(detector=PhoneRegex(), vault=v); say(gw, "c1", "b1", "11111 22222")
     with v.svc.ctx.db.transaction() as tx: v.svc.ctx.repo.set_borrower_state(tx, "b1", "ERASURE_PENDING")
-    say(gw, "c1", "b1", "hello"); assert "11111" not in memory_dump(gw) and "c1" not in gw.history
+    out = say(gw, "c1", "b1", "55555 66666", request_id="R2"); assert out["status"] == "blocked" and held(gw, "55555", "66666") == []
+    assert gw.remember_turn("c1", "Agent", "hello again", borrower_id="b1") is False, "and remember_turn refuses too"
+    with v.svc.ctx.db.transaction() as tx: assert tx.query("SELECT 1 FROM vault_context WHERE conversation_id = 'c1'")[0], "(the row is the vault's to delete: the gateway never writes for this borrower)"
 
 
-def test_erasing_one_conversation_flushes_only_that_conversation_from_the_gateway():
+def test_erasing_one_conversation_leaves_the_borrowers_other_conversation_alone():
     v = VaultClient(); gw = mk(detector=PhoneRegex(), vault=v)
     say(gw, "c1", "b1", "11111 22222"); say(gw, "c2", "b1", "33333 44444")
     assert v.destroy("c1") >= 1                                                  # conversation-scope erasure in the vault
-    say(gw, "c1", "b1", "hello again")
-    dump = memory_dump(gw); assert "11111" not in dump and "c1" not in gw.name_tokens
-    assert "33333" in dump and "c2" in gw.history, "the borrower's other conversation survives"
-    assert gw.context_stats["vanished_flushed"] == 1
+    assert v.load_context("c1", "b1") is None and v.load_context("c2", "b1") is not None
+    say(gw, "c1", "b1", "hello again"); ver, state = v.load_context("c1", "b1")
+    assert [t["text"] for t in state["history"]] == ["my number is hello again"] and state["n"] == 1, "a conversation erased in the vault starts again from nothing: no old turn comes back"
 
 
-def test_forget_borrower_is_an_immediate_hook_for_in_process_callers():
-    gw = mk(detector=PhoneRegex()); say(gw, "c1", "b1", "11111 22222"); say(gw, "c2", "b1", "33333 44444"); say(gw, "c3", "b2", "55555 66666")
-    assert gw.forget_borrower("b1") == 2
-    dump = memory_dump(gw); assert "11111" not in dump and "33333" not in dump and "55555" in dump
-    assert not [k for k in gw.replies if k[1] in ("c1", "c2")], "the retry cache is flushed with the conversation"
+def test_the_vault_context_lives_five_minutes_after_the_last_write_and_not_longer():
+    import layer3_gateway.graph as G
+    class Clk:
+        t = 1_700_000_000.0
+        def __call__(self): return self.t
+    clk = Clk(); v = VaultClient(); v.svc.ctx.clock = clk; gw = mk(detector=PhoneRegex(), vault=v)
+    assert G.CONTEXT_TTL == 300.0 and gw.history_ttl == 300.0
+    say(gw, "c1", "b1", "11111 22222")
+    clk.t += 299; assert v.load_context("c1", "b1") is not None
+    say(gw, "c1", "b1", "33333 44444", request_id="R2")                           # a write restarts the 5 minutes (idle expiry)
+    clk.t += 299; assert v.load_context("c1", "b1") is not None and v.load_context("c1", "b1")[1]["n"] == 2
+    clk.t += 2; assert v.load_context("c1", "b1") is None, "300 s after the last write the vault refuses to read it"
+    say(gw, "c1", "b1", "55555 66666", request_id="R3"); ver, state = v.load_context("c1", "b1")
+    assert [t["text"] for t in state["history"]] == ["my number is 55555 66666"] and state["n"] == 1, "what expired did not come back"
+
+
+def test_a_context_that_expires_while_a_request_is_running_is_not_brought_back_by_the_save():
+    class Clk:
+        t = 1_700_000_000.0
+        def __call__(self): return self.t
+    clk = Clk(); v = VaultClient(); v.svc.ctx.clock = clk
+    gw = mk(detector=PhoneRegex(), vault=v, llm=lambda m: (setattr(clk, "t", clk.t + 400), "ok")[1])           # the LLM is slow: the context expires meanwhile
+    say(gw, "c1", "b1", "11111 22222", request_id="R1", ) ; v.save_context("c1", "b1", {"v": 1, "n": 5, "history": [{"speaker": "Customer", "text": "OLD SECRET TURN"}], "names": {"oldname": "Oldname"},
+                                                                                        "name_tokens": {}, "entities": [], "replies": []}, ttl_seconds=300)
+    say(gw, "c1", "b1", "33333 44444", request_id="R2")
+    ver, state = v.load_context("c1", "b1")
+    assert "OLD SECRET TURN" not in json.dumps(state) and "oldname" not in state["names"], "the old context had expired during the request: it must not be merged back in"
+    assert [t["text"] for t in state["history"]] == ["my number is 33333 44444"]
+
+
+def test_no_background_thread_exists_any_more_and_the_old_constructor_arguments_are_accepted_and_ignored():
+    import threading
+    before = set(threading.enumerate()); gw = mk(detector=PhoneRegex(), sweep_interval=0.05, clock=lambda: 0.0)
+    assert set(threading.enumerate()) == before, "nothing to sweep, so no thread"
+    gw2 = mk(detector=PhoneRegex(), history_ttl=120); assert gw2.history_ttl == 120.0
+    for bad in (0, -1, True, "5"):
+        try: mk(detector=PhoneRegex(), history_ttl=bad)
+        except ValueError: pass
+        else: raise AssertionError(f"history_ttl={bad!r} was accepted")
 
 
 def test_the_in_memory_log_is_capped():
@@ -624,7 +657,8 @@ def test_a_retry_that_lands_on_a_different_process_gets_the_same_reply_without_a
     assert len(calls) == 1 and again["borrower_reply"] == first["borrower_reply"] and again["log_entry"] == first["log_entry"]
     assert [e["outcome"] for e in events_of(b) if e["event"] == "LLM_RESPONDED"] == ["replayed"]
     restarted = mk(vault=v, llm=llm); assert restarted.process(REQ)["borrower_reply"] == first["borrower_reply"] and len(calls) == 1, "a brand-new process (restart) replays it too"
-    assert len(a.history["C-999"]) == 1 and "C-999" not in b.history or len(b.history.get("C-999", [])) <= 1, "a replay adds nothing to the conversation history"
+    assert v.load_context("C-999", "B-777")[1]["n"] == 1, "a replay adds nothing to the conversation history"
+    assert held(a, "98450") == [] and held(b, "98450") == [], "and neither process holds the reply or the text"
 
 
 def test_the_replies_are_stored_encrypted_and_only_in_tokenised_form():

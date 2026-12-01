@@ -1,9 +1,7 @@
 """Tokenisation: detected PII in, masked text + safe references out.
 Flow: validate -> check borrower/key state -> scoped blind-index lookup -> reuse or create (random token, AES-GCM encrypt) -> one
 transaction -> masked text.  Any failure raises; the caller (gateway) must then NOT forward the raw text (fail closed)."""
-import logging
 import random
-import re
 import time
 
 from shared.constants import canonical_purpose

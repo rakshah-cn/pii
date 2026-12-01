@@ -8,19 +8,23 @@ The audit has four independent checks on the tokenised text (digit tripwire, spo
 (a second pattern family and a re-scan with the Layer-1 rules - extra safety, not required by the spec). Replies are rehydrated only for audience="borrower",
 after unknown tokens and invented PII were removed.
 
+STATELESS: the gateway process remembers nothing about any conversation. What it needs between two messages (the last raw turns, name parts, number pieces, the replies kept for client
+retries) lives ONLY in the encrypted shared context of the Layer 2 vault, expires CONTEXT_TTL (5 min) after the conversation's last write, and is erased with the borrower. A request loads
+it, works on a private copy, merges its changes back, and drops it (layer3_gateway/context.py). So an erasure leaves nothing in any gateway process, and any process can serve any message.
+An incoming message that already holds vault placeholders (a masked transcript passed back through) is not masked twice; common words at the edge of a detector span are not swallowed
+(layer3_gateway/spans.py).
+
 Use:  gw = Gateway();  out = gw.handle("call-1", "Customer", "my number is 98450 12345")        or   gw.process({"request_id":..., "borrower_id":..., "conversation_id":..., "purpose":..., "text":...})
 """
 import collections
 import concurrent.futures
 import contextlib
 import hashlib
-import json
 import os
 import re
 import threading
 import time
 import uuid
-import weakref
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -33,23 +37,27 @@ from layer2_vault.services.context_service import MAX_BYTES as CONTEXT_MAX_BYTES
 from layer3_gateway import audit as au
 from layer3_gateway import llm as llmmod
 from layer3_gateway import router
+from layer3_gateway import spans as spanlib
 from layer3_gateway.consent import ConsentGate
+from layer3_gateway.context import CONTEXT_TTL, HISTORY_TURNS, Ctx, fit
 from layer3_gateway.events import Events
 from layer3_gateway.vault_client import VaultClient
 
 TOKEN = re.compile(r"<[A-Z_]+_\d+>")
 UNCERTAIN = {"NUMBER_FRAGMENT", "ID_ALNUM", "ID_FRAGMENT"}     # masked like everything else; kept only to document which labels Layer 1 is unsure about
 MAX_RETRIES = 2
-HISTORY_TURNS = 6          # earlier raw turns kept IN MEMORY ONLY, so a number said in pieces can be joined
-OVERMASK_WARN = 0.6        # a message longer than 20 characters whose tokenised form is more than this share placeholders gets a warning ...
-OVERMASK_BLOCK = au.UTILITY_MAX_SHARE   # ... and is BLOCKED above 85% (audit check 4)
+OVERMASK_WARN = 0.6        # a message longer than 20 characters whose tokenised form is more than this share placeholders gets a warning (it is BLOCKED above au.UTILITY_MAX_SHARE = 85%, audit check 4)
 DETECT_TIMEOUT = 10.0      # seconds; None is NOT allowed to mean 'wait forever'
 MAX_STUCK_DETECTIONS = 3   # abandoned (timed-out) detector calls tolerated before failing closed outright
-HISTORY_TTL = 900.0        # seconds (15 min): everything the gateway remembers about a conversation is dropped after this much idle time (DPDP: no raw text kept longer than needed)
 MAX_MESSAGE_CHARS = int(os.environ.get("GATEWAY_MAX_MESSAGE_CHARS", "4000"))   # a real turn is far shorter (the longest of 210,000 synthetic turns: 392 characters). One huge message must not be able to freeze the process.
-LOCK_STRIPES = 64          # same-conversation requests take one of these locks around memory + tokenise (striped: bounded memory, no clean-up, no lock ordering problem: a request holds one at a time)
-NOT_REMEMBERED = ("empty_or_invalid_input", "invalid_request", "message_too_long")   # reasons whose raw text must never be kept in memory or in the shared context
+LOCK_STRIPES = 64          # same-conversation requests take one of these locks around the final context merge + save only (striped: bounded memory, no clean-up, no lock ordering problem: a request holds one at a time)
+NOT_REMEMBERED = ("empty_or_invalid_input", "invalid_request", "message_too_long", "context_unavailable")   # reasons whose raw text must never be kept in memory or in the shared context
 _ID = re.compile(r"[A-Za-z0-9_.:\-]{1,128}")
+MAX_SPEAKER_CHARS = 64     # a speaker label is 'Customer' / 'Agent': it goes into the context and the detector, so it is validated like an id (length, type, no control characters)
+
+
+def _is_speaker(v):
+    return isinstance(v, str) and 1 <= len(v) <= MAX_SPEAKER_CHARS and v.isprintable()
 
 
 def _is_id(v):
@@ -58,10 +66,7 @@ def _is_id(v):
 
 
 LOG_MAX = 10000            # the in-memory (masked) log keeps the newest entries only
-REPLAY_CACHE_MAX = 1000    # this process's local copy of sanitised, TOKENISED replies (bounded). The SOURCE OF TRUTH is the encrypted shared context in the vault (below)
-CONTEXT_REPLIES = 8        # replies per conversation kept in the vault context: enough for a client retrying its last few requests, small enough to stay far below the size cap
-CONTEXT_REPLY_MAX_CHARS = 4000
-MODEL_CACHE_MAX = 2000     # Layer 1's model keeps an in-memory result cache that is ALWAYS on (use_cache=False only stops the disk copy): bounded here so a long-running gateway cannot grow without limit
+MODEL_CACHE_MAX = 2000     # for a detector that brings its own Layer-1 model cache (the always-on in-memory one): bounded so a long-running gateway cannot grow without limit. make_detector() installs a cache that keeps nothing.
 SAFE_KEYS = ("request_id", "conversation_id", "status", "reason", "masked_text", "reply", "reply_masked", "log_entry", "trace", "retries",
              "warnings", "masked_share", "turn_no", "audit_results", "pre_llm_ms")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +99,8 @@ class GatewayState(TypedDict, total=False):
     llm_reply: str
     replayed: bool          # True when the reply came from the retry cache (the LLM was not called again)
     erased: bool            # the vault says this borrower is erased / being erased: nothing about this message may be remembered
+    ctx: Any                # this request's private copy of the conversation context (loaded from the vault at the start, merged back at the end; never kept by the gateway)
+    preexisting: list       # vault placeholders already present in the incoming text (a masked transcript passed back through): protected from detection, not counted by the over-masking guard
     reply_masked: str       # the tokenised reply: this is what gets logged
     log_entry: str
     pre_llm_ms: float       # entry -> LLM dispatch boundary (the 50 ms budget covers this)
@@ -147,6 +154,7 @@ def make_detector(model=True, threads=None):
                    model_last_only=True, model_backend="onnx_int8" if onnx else "torch")
     if det.model:
         det.model.use_cache = False
+        det.model.cache = _NoCache()                      # stateless: Layer 1's always-on in-memory cache would index every message by hash for the life of the process
         threads = threads or int(os.environ.get("GATEWAY_MODEL_THREADS", "0")) or None
         if threads and onnx:
             from layer1_detection.model import OrtShim
@@ -171,42 +179,71 @@ def http_status(reason):
     return 503          # a dependency (detector, vault, consent service, LLM, audit sink) is unavailable: nothing was sent
 
 
+class _NoCache(dict):
+    """A dict that never stores anything. Layer 1's model keeps an always-on in-memory result cache keyed by an MD5 of every message it reads (use_cache=False only stops the disk copy):
+    in a stateless gateway that would be a process-lifetime index of what was said, so make_detector() swaps it for this."""
+    def __setitem__(self, k, v):
+        pass
+
+    def setdefault(self, k, d=None):
+        return d
+
+    def update(self, *a, **k):
+        pass
+
+
 class Gateway:
     def __init__(self, detector=None, audit_detector=None, vault=None, llm=None, detect_timeout=DETECT_TIMEOUT, overmask_action="block",
                  consent=None, events=None, llm_timeout=llmmod.DEFAULT_TIMEOUT, shared_context=True,
-                 history_ttl=HISTORY_TTL, sweep_interval=60.0, clock=None, persistence=None):
+                 history_ttl=None, sweep_interval=None, clock=None, persistence=None):
+        """STATELESS (see the module note). shared_context=False switches the conversation memory OFF altogether (every message is then read on its own: no joined numbers, no name memory,
+        no previous-turn context, no retry replay) - there is no local memory to fall back on any more. history_ttl: seconds the vault keeps a conversation's context after its last write
+        (default CONTEXT_TTL = 300; the vault's retention policy is a ceiling). sweep_interval is accepted for old callers and ignored: there is nothing to sweep. clock is kept as a plain
+        attribute because the demo console's overview reads gw.clock() (nothing inside the gateway uses it any more)."""
         self.detector = detector or make_detector(model=True)
         self.audit_detector = audit_detector or Detector(use_rules=True, use_model=False)  # fast, deterministic
         self.vault = self._as_client(vault) if vault is not None else VaultClient()   # the modular, database-backed Layer 2 vault: needs VAULT_MASTER_KEY + VAULT_DB_URL / VAULT_DB_PATH (or an explicit dev opt-out)
+        self.compliance = None
+        if persistence is None:                      # COMPLIANCE_DB_URL set -> the PostgreSQL stores of Layers 4 / 5 / 7 are the default (persistence=False switches them off)
+            from layer3_gateway import pg_stack
+            self.compliance = pg_stack.build_stack()
+            if self.compliance is not None:
+                persistence, events = self.compliance.persistence, events or self.compliance.events
         self.consent = consent or ConsentGate()                                            # Layer 4
         self.events = events or Events()                                                   # Layer 7 (in-memory sink by default)
         self.llm = llm or self._stub_llm
         self.llm_timeout = llm_timeout
+        self.clock = clock or time.monotonic
         self.detect_timeout = DETECT_TIMEOUT if detect_timeout is None else detect_timeout
         self._stuck = []               # futures of detector calls that timed out and are still running
         self.overmask_action = overmask_action          # "block" (default) or "flag"
-        self.entity_tokens = {}        # (conversation_id, entity id) -> {"token","turn","joined"}: one token per number said in pieces
-        self.replies = collections.OrderedDict()   # (request_id, conversation, hash of text) -> sanitised tokenised reply: makes a client retry idempotent at the LLM too
         self.log = []                  # masked text only (never rehydrated text)
-        self.history = {}              # conversation_id -> the last HISTORY_TURNS raw turns (memory; also kept ENCRYPTED in the vault when shared_context is on)
-        self.turns = {}                # conversation_id -> number of turns seen (history is trimmed, the count is not)
-        self.shared_context = shared_context and hasattr(self.vault, "load_context")
-        self.ctx_version = {}          # conversation_id -> version of the shared context this process last saw / wrote
+        self.memory = bool(shared_context) and hasattr(self.vault, "load_context") and hasattr(self.vault, "save_context")
+        ttl = CONTEXT_TTL if history_ttl is None else history_ttl
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not ttl > 0:
+            raise ValueError("history_ttl must be a positive number of seconds")
+        self.context_ttl = float(ttl)
         self.context_stats = collections.Counter()
-        self.persistence = persistence               # optional layer3_gateway.persist.LogPersistence: tokenised log record via Layer 4's guarded write + Layer 5 lineage
+        self.persistence = persistence or None       # optional layer3_gateway.persist.LogPersistence: tokenised log record via Layer 4's guarded write + Layer 5 lineage (False = off)
         self.persist_stats = collections.Counter()
-        self.clock = clock or time.monotonic
-        self.history_ttl = history_ttl
-        self.last_seen = {}            # conversation_id -> clock() of its last processed message (drives the idle TTL)
-        self.owner_of = {}             # conversation_id -> borrower id (or "conv:<id>"): lets an erasure flush every conversation of a borrower
-        self._last_sweep = self.clock()
-        self.name_tokens = {}          # conversation_id -> {name part (casefold): token of the full name}
-        self.names = {}                # conversation_id -> NameMemory: parts of detected names, whole conversation (memory only, never logged)
+        self.span_stats = collections.Counter()      # how many spans were trimmed / how many placeholders protected: counts only
+        self.audit_stats = collections.Counter()     # audit events written / not written (counts only): a sink that is down must not fail silently in the default non-strict mode
         self._trim_lock = threading.Lock()
         self._stripes = [threading.Lock() for _ in range(LOCK_STRIPES)]
         self.graph = self._build()
-        if sweep_interval:
-            self._start_sweeper(sweep_interval)
+
+    @property
+    def shared_context(self):
+        return self.memory
+
+    @property
+    def history_ttl(self):
+        return self.context_ttl
+
+    @property
+    def last_seen(self):
+        """Compatibility (the demo console reads it): the gateway holds no conversation, so nothing is ever idle in it. The vault expires the context."""
+        return {}
 
     @staticmethod
     def _as_client(vault):
@@ -217,19 +254,18 @@ class Gateway:
             return VaultClient(services=vault.svc)
         raise TypeError("Gateway needs a layer2_vault VaultClient (the modular vault); the legacy single-file Vault is no longer supported")
 
-    def forget(self, conversation_id):
-        """Drop every in-memory trace of a conversation (raw history, joined-number state, name parts, retry-cache replies). Erasure hook; also used by the idle TTL."""
-        self.history.pop(conversation_id, None)
-        self.turns.pop(conversation_id, None)
-        self.ctx_version.pop(conversation_id, None)
-        self.last_seen.pop(conversation_id, None)
-        self.owner_of.pop(conversation_id, None)
-        for k in [k for k in list(self.replies) if k[1] == conversation_id]:           # list(): a C-level copy; iterating the live dict while another thread adds to it raises
-            self.replies.pop(k, None)
-        self.names.pop(conversation_id, None)
-        self.name_tokens.pop(conversation_id, None)
-        for k in [k for k in list(self.entity_tokens) if k[0] == conversation_id]:
-            self.entity_tokens.pop(k, None)
+    def forget(self, conversation_id=None):
+        """Kept for old callers. There is nothing to forget: the gateway keeps no conversation in its own memory. The context lives in the vault and goes with the borrower's erasure
+        (Layer 6), or by itself CONTEXT_TTL after the last message."""
+        return False
+
+    def forget_borrower(self, borrower_id=None):
+        """Kept for old callers; see forget(). Always 0: no conversation of any borrower is held here."""
+        return 0
+
+    def purge_idle(self):
+        """Kept for old callers (there is no idle memory to purge): 0."""
+        return 0
 
     # ---- the LLM call (stub: replace with llm.make_bedrock_llm(...); it only ever receives masked text)
     @staticmethod
@@ -239,8 +275,8 @@ class Gateway:
 
     @contextlib.contextmanager
     def _stripe(self, cid, wait=30.0):
-        """The lock for one conversation (shared by the conversations that hash to it): taken around the memory + tokenise steps, so two requests of ONE conversation can never swap each
-        other's pending token references (found by review: a name was rehydrated as a phone number). A bounded wait: if it cannot be had the request fails closed."""
+        """The lock for one conversation (shared by the conversations that hash to it): taken around the final context merge + save ONLY (a few milliseconds, never around the LLM call), so two
+        requests of one conversation in this process cannot overwrite each other's changes. A bounded wait: if it cannot be had the request fails closed."""
         lock = self._stripes[hash(cid) % LOCK_STRIPES]
         if not lock.acquire(timeout=wait):
             raise TimeoutError("conversation_busy")
@@ -249,122 +285,59 @@ class Gateway:
         finally:
             lock.release()
 
-    # ---- nodes -------------------------------------------------------------------------------
-    def forget_borrower(self, borrower_id):
-        """Flush EVERY conversation this process remembers for a borrower (erasure hook). Returns how many were dropped."""
-        cids = [c for c, o in list(self.owner_of.items()) if o == borrower_id]
-        for c in cids:
-            self.forget(c)
-        return len(cids)
-
-    def purge_idle(self):
-        """Drop every conversation idle for longer than history_ttl. Returns how many."""
-        now, n = self.clock(), 0
-        for cid, t in list(self.last_seen.items()):
-            if now - t > self.history_ttl:
-                self.forget(cid); n += 1
-        self._last_sweep = now
-        self.context_stats["expired"] += n
-        return n
-
-    def _start_sweeper(self, interval):
-        """A daemon thread enforces the idle TTL even when the process gets no traffic. It holds only a weak reference, so it never keeps a gateway alive."""
-        ref = weakref.ref(self)
-
-        def loop():
-            while True:
-                time.sleep(interval)
-                g = ref()
-                if g is None:
-                    return
-                try:
-                    g.purge_idle()
-                except Exception:
-                    pass
-                del g
-        threading.Thread(target=loop, daemon=True, name="gateway-ttl-sweeper").start()
-
-    # ---- shared conversation context: several gateway processes can serve one conversation ------------------------------------
-    def _snapshot(self, cid):
-        nm = self.names.get(cid)
-        snap = {"v": 1, "n": self.turns.get(cid, 0), "history": list(self.history.get(cid, []))[-HISTORY_TURNS:], "names": dict(nm.parts) if nm else {},
-                "name_tokens": {k: v for k, v in list(self.name_tokens.get(cid, {}).items()) if isinstance(v, str)},
-                "entities": [[k[1], dict(rec)] for k, rec in list(self.entity_tokens.items()) if k[0] == cid and isinstance(rec["token"], str)],
-                # sanitised, tokenised replies of the latest requests: lets ANY process answer a client retry without calling the LLM again (stored encrypted, expires, erased with the borrower)
-                "replies": [[k[0], k[2], v] for k, v in list(self.replies.items()) if k[1] == cid and len(v) <= CONTEXT_REPLY_MAX_CHARS][-CONTEXT_REPLIES:]}
-        return self._fit(snap)
-
-    def _fit(self, snap):
-        """The vault refuses a context over its size limit, and the refusal was silent (other processes then got no shared context). Drop the OLDEST replies, then the oldest turns, until it fits."""
-        limit, trimmed = CONTEXT_MAX_BYTES - 1024, False
-        while len(json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > limit:
-            if snap["replies"]:
-                snap["replies"].pop(0)
-            elif len(snap["history"]) > 1:
-                snap["history"].pop(0)
-            else:
-                break
-            trimmed = True
-        if trimmed:
-            self.context_stats["trimmed"] += 1
-        return snap
-
-    def _apply(self, cid, state):
-        if not isinstance(state, dict) or state.get("v") != 1:
-            return
-        self.history[cid] = [dict(t) for t in state.get("history", [])][-HISTORY_TURNS:]
-        self.turns[cid] = int(state.get("n", len(self.history[cid])))
-        nm = NameMemory(); nm.parts = dict(state.get("names", {})); self.names[cid] = nm
-        self.name_tokens[cid] = dict(state.get("name_tokens", {}))
-        for k in [k for k in list(self.entity_tokens) if k[0] == cid]:
-            self.entity_tokens.pop(k, None)
-        for ent, rec in state.get("entities", []):
-            self.entity_tokens[(cid, ent)] = rec
-        for req, h, reply in state.get("replies", []):
-            self.replies[(req, cid, h)] = reply                        # a retry that lands on THIS process finds the answer another process already gave
-        while len(self.replies) > REPLAY_CACHE_MAX:
-            self.replies.popitem(last=False)
-
-    def _sync_in(self, cid, borrower_id):
-        """If ANOTHER process advanced this conversation since we last looked, adopt its memory (one cheap version check; the context is only decrypted when it changed)."""
-        """Returns True when the vault says this borrower is ERASED / being erased (everything we remember about them has then been flushed)."""
-        if not self.shared_context:
-            return False
-        known = self.ctx_version.get(cid)
+    # ---- the conversation context: loaded from the vault at the start of a request, merged back and saved at the end -------------------------------------------------------
+    def _load_ctx(self, cid, borrower_id):
+        """-> (Ctx, erased, error). erased=True: the vault says this borrower is ERASED / being erased (nothing about the message may be processed or remembered). error: a code when the
+        context store could not be read - the request is then BLOCKED (fail closed: without the context a name said earlier, or the first half of a number, would not be masked)."""
+        if not self.memory:
+            return Ctx(), False, None
         try:
-            res = self.vault.load_context(cid, borrower_id, newer_than=known, strict=True)
+            res = self.vault.load_context(cid, borrower_id, strict=True)
         except VaultDenied as e:
-            if e.code == "borrower_not_active":                   # the vault confirms an erasure: flush this borrower's conversations from memory
-                self.forget(cid)
-                self.forget_borrower(borrower_id if borrower_id is not None else f"conv:{cid}")
-                self.context_stats["erasure_flushed"] += 1
-                return True
+            if e.code == "borrower_not_active":
+                self.context_stats["erased_seen"] += 1
+                return Ctx(), True, None
             self.context_stats["load_failed"] += 1
-            return False
+            return Ctx(), False, "context_unavailable"
         except Exception:
             self.context_stats["load_failed"] += 1
-            return False                                      # carry on with our own memory; the vault being down is handled (blocked) at tokenise
-        if res is None and known is not None:
-            self.forget(cid)                                  # we had a shared context for this conversation and it is gone (conversation erased, expired or re-keyed): forget our copy too
-            self.context_stats["vanished_flushed"] += 1
-            return False
-        if res and res[1] is not None:
-            self._apply(cid, res[1]); self.ctx_version[cid] = res[0]; self.context_stats["adopted"] += 1
-        elif res:
-            self.ctx_version[cid] = res[0]
-        return False
+            return Ctx(), False, "context_unavailable"
+        self.context_stats["loaded"] += 1
+        return (Ctx(res[1], res[0]) if res and res[1] is not None else Ctx()), False, None
 
-    def _sync_out(self, cid, borrower_id):
-        if not self.shared_context:
-            return
+    def _commit(self, cid, borrower_id, ctx, turns):
+        """Merge what this request changed (+ its new raw turns) onto the vault's LATEST context and save it with the TTL. -> None, or a reason code when it could not be saved (the caller
+        then withholds the answer: the memory a later message depends on was not stored). ctx=None: nothing but the turns (a crashed request, remember_turn)."""
+        if not self.memory:
+            return None
+        ctx = ctx if ctx is not None else Ctx()
+        ctx.new_turns = [dict(t) for t in turns]
         try:
-            self.ctx_version[cid] = self.vault.save_context(cid, borrower_id, self._snapshot(cid)); self.context_stats["saved"] += 1
+            with self._stripe(cid):
+                res = self.vault.load_context(cid, borrower_id, newer_than=ctx.version, strict=True)       # one cheap version check: the context is only decrypted again if someone else changed it
+                if res is None:
+                    fresh = Ctx()                                  # none exists (never did / expired / conversation erased / re-keyed): start empty - what expired must not come back
+                elif res[1] is None:
+                    fresh = Ctx(ctx.base_state(), res[0])          # unchanged since this request loaded it
+                else:
+                    fresh = Ctx(res[1], res[0]); self.context_stats["merged"] += 1
+                snap, trimmed = fit(ctx.apply_onto(fresh).to_state(), CONTEXT_MAX_BYTES - 1024)
+                self.vault.save_context(cid, borrower_id, snap, ttl_seconds=self.context_ttl)
+            if trimmed:
+                self.context_stats["trimmed"] += 1
+            self.context_stats["saved"] += 1
+            return None
+        except VaultDenied as e:
+            self.context_stats["save_failed"] += 1
+            return "vault_error:borrower_not_active" if e.code == "borrower_not_active" else "context_save_failed"
         except Exception:
-            self.context_stats["save_failed"] += 1        # never blocks the message: the context is a convenience for OTHER processes, our own memory is intact
+            self.context_stats["save_failed"] += 1
+            return "context_save_failed"
 
     def _initialize(self, st):
         """Start of the request: events, input validation, and the Layer 4 consent / purpose check. A 'no' (or a Layer 4 that cannot answer) blocks before ANY detection."""
-        ids_ok = _is_id(st.get("request_id")) and _is_id(st.get("conversation_id")) and all(st.get(k) is None or _is_id(st.get(k)) for k in ("borrower_id", "consent_id"))
+        ids_ok = (_is_id(st.get("request_id")) and _is_id(st.get("conversation_id")) and all(st.get(k) is None or _is_id(st.get(k)) for k in ("borrower_id", "consent_id"))
+                  and _is_speaker(st.get("speaker")))
         ev = self.events.begin(st.get("request_id") if _is_id(st.get("request_id")) else None, st.get("borrower_id") if _is_id(st.get("borrower_id")) else None, st.get("purpose"))
         base = {"_ev": ev, "_t0": time.perf_counter(), "trace": ["initialize"]}
         text = st.get("text", "")
@@ -390,19 +363,34 @@ class Gateway:
             ev.add("CONSENT_DENIED", reason=d.reason)
             return {**base, "status": "blocked", "reason": "consent_unavailable" if d.unavailable else f"consent_denied:{d.reason}"}
         assert len(normalise(text)) == len(text)        # offsets stay valid on the original text
-        erased = self._sync_in(st["conversation_id"], st.get("borrower_id"))
-        return {**base, "work_text": text, "retries": 0, "status": "ok", "warnings": [], "purpose": d.purpose, "erased": erased,
-                "turn_no": self.turns.get(st["conversation_id"], 0)}
+        ctx, erased, err = self._load_ctx(st["conversation_id"], st.get("borrower_id"))
+        if err:                                                            # the context store is down: fail closed (see _load_ctx)
+            ev.add("L3_BLOCKED", reason=err)
+            return {**base, "status": "blocked", "reason": err}
+        return {**base, "work_text": text, "retries": 0, "status": "ok", "warnings": [], "purpose": d.purpose, "erased": erased, "ctx": ctx, "turn_no": ctx.n}
+
+    def _protected_tokens(self, st, turns):
+        """-> (known placeholders found in the window, their regions in the NEWEST turn). 'Known' = held by the vault for THIS borrower and conversation: only those are the gateway's own
+        placeholders. One regex pass first, so an ordinary message (no placeholder-shaped text) costs no vault call."""
+        if not any(TOKEN.search(t["text"]) for t in turns):
+            return set(), []
+        try:
+            known = set(self.vault.tokens(st["conversation_id"], borrower_id=st.get("borrower_id")))
+        except Exception:
+            self.span_stats["token_lookup_failed"] += 1                    # no protection is the MORE masking option (the old behaviour): never a leak
+            return set(), []
+        return known, spanlib.token_regions(turns[-1]["text"], known)
 
     def _detect(self, st):
         t = time.perf_counter()
-        cid = st["conversation_id"]
+        cid, ctx = st["conversation_id"], st["ctx"]
         if st.get("erased"):                                               # the vault says this borrower is erased: nothing about this message may be processed or remembered
             return {"status": "blocked", "reason": "vault_error:borrower_not_active", "trace": st["trace"] + ["detect"]}
-        self.last_seen.setdefault(cid, self.clock())                       # a TTL clock and an owner exist from the moment any memory is made, even if this message ends up blocked
-        self.owner_of.setdefault(cid, st.get("borrower_id") if st.get("borrower_id") is not None else f"conv:{cid}")
-        prior = self.history.get(st["conversation_id"], [])[-HISTORY_TURNS:]
+        prior = ctx.history[-HISTORY_TURNS:]
         turns = prior + [{"speaker": st["speaker"], "text": st["text"]}]
+        known, protected = self._protected_tokens(st, turns)
+        if known:                                                          # an already-masked message: the model must not read the vault's placeholders (it turned 'Agent' into an address)
+            turns = [dict(x, text=spanlib.hide_regions(x["text"], spanlib.token_regions(x["text"], known))) for x in turns]
         self._stuck = [f for f in self._stuck if not f.done()]
         if len(self._stuck) >= MAX_STUCK_DETECTIONS:                 # detector looks hung: do not pile up more threads
             return {"status": "blocked", "reason": "detector_unhealthy", "trace": st["trace"] + ["detect"]}
@@ -417,13 +405,21 @@ class Gateway:
         except Exception as e:                           # any detector failure -> fail closed
             return {"status": "blocked", "reason": f"detector_error:{type(e).__name__}", "trace": st["trace"] + ["detect"]}
         self._trim_model_cache()
-        with self._stripe(cid):
-            nm = self.names.setdefault(cid, NameMemory())
-            spans = spans + nm.find(st["text"], spans)       # a name said earlier than the window is still masked (source='memory')
-            nm.update(st["text"], spans)
-        spans = merge_spans(spans)
-        st["_ev"].add("L1_DETECT_COMPLETE", spans=len(spans), ms=round((time.perf_counter() - t) * 1000, 2))
-        return {"spans": spans, "trace": st["trace"] + ["detect"]}
+        # span hygiene BEFORE the name memory learns from the spans (a sloppy 'and Ramesh' must not teach it that 'and' is a name)
+        cut_back = spanlib.exclude_regions(spans, protected, st["text"])      # first: no span covers a placeholder (what is left of it is then trimmed like any other span)
+        spans = spanlib.trim_stopwords(st["text"], cut_back)
+        n_trimmed = sum(1 for a, b in zip(cut_back, spans) if a is not b)
+        nm = NameMemory(); nm.parts = ctx.names
+        spans = spans + nm.find(st["text"], spans)       # a name said earlier than the window is still masked (source='memory')
+        nm.update(st["text"], spans)
+        ctx.names = nm.parts
+        spans = spanlib.exclude_regions(merge_spans(spans), protected, st["text"])
+        if n_trimmed:
+            self.span_stats["trimmed"] += n_trimmed
+        if protected:
+            self.span_stats["protected_tokens"] += len(protected)
+        st["_ev"].add("L1_DETECT_COMPLETE", spans=len(spans), ms=round((time.perf_counter() - t) * 1000, 2), trimmed=n_trimmed, protected=len(protected))
+        return {"spans": spans, "preexisting": sorted(set(TOKEN.findall(st["text"])) & known), "trace": st["trace"] + ["detect"]}
 
     def _trim_model_cache(self):
         """Keep Layer 1's always-on model cache bounded. Drops the OLDEST entries only: a concurrent detection reads the entry it has just written (always the newest), so trimming
@@ -444,8 +440,8 @@ class Gateway:
 
     def _plan_span(self, st, s, raw, known, items, deferred):
         """Decide what one span becomes WITHOUT calling the vault: an existing token, or 'the k-th new value of the batch'. One token per span - except pieces of ONE
-        number (same `entity`, from Layer 1) share a token, and a name part reuses the token of the full name."""
-        cid, turn = st["conversation_id"], st.get("turn_no", 0)
+        number (same `entity`, from Layer 1) share a token, and a name part reuses the token of the full name. The memories are this request's private copy of the conversation context."""
+        ctx, turn = st["ctx"], st.get("turn_no", 0)
 
         def new(label, value):
             items.append((label, value))
@@ -453,7 +449,7 @@ class Gateway:
         if s.get("token") and s["token"] in known:
             return s["token"]                                          # audit found a surviving copy of a known value
         if s["label"] in ("PERSON", "NAME"):
-            parts = self.name_tokens.setdefault(cid, {})
+            parts = ctx.name_tokens
             if raw.casefold() in parts:
                 return parts[raw.casefold()]                           # 'Kumar' later (model- or memory-detected) -> same token as 'Ramesh Kumar'
             ref = new(s["label"], raw)
@@ -463,15 +459,14 @@ class Gateway:
         ent, joined = s.get("entity"), s.get("joined_value")
         if ent is None:
             return new(s["label"], raw)
-        key = (cid, ent)
-        rec = self.entity_tokens.get(key)
+        rec = ctx.entities.get(ent)
         if rec and turn - rec["turn"] > HISTORY_TURNS:
             rec = None                                                 # entity ids are only meaningful inside one window
         if rec and joined and rec.get("joined") and not (_n(joined).startswith(_n(rec["joined"])) or _n(rec["joined"]).startswith(_n(joined))):
             rec = None                                                 # same id, different number: do not merge
         if rec is None:
             ref = new(s["label"], joined or raw)
-            self.entity_tokens[key] = {"token": ref, "turn": turn, "joined": joined, "pieces": [_n(raw)]}
+            ctx.entities[ent] = {"token": ref, "turn": turn, "joined": joined, "pieces": [_n(raw)]}
             return ref
         if _n(raw) not in rec["pieces"] or joined:                    # a further piece of the same number
             deferred.append((rec["token"], None if joined else raw, joined))
@@ -479,22 +474,21 @@ class Gateway:
         rec["turn"], rec["joined"] = turn, joined or rec.get("joined")
         return rec["token"]
 
-    def _settle_refs(self, cid, answers):
-        """Replace _Pending references held in the conversation memories by real tokens (answers = list of tokens), or - when the vault failed (answers=None) - forget them."""
+    @staticmethod
+    def _settle_refs(ctx, answers):
+        """Replace _Pending references held in the request's context by real tokens (answers = list of tokens), or - when the vault failed (answers=None) - forget them."""
         def fix(v):
             return answers[v.k] if isinstance(v, _Pending) and answers is not None else v
-        parts = self.name_tokens.get(cid, {})
+        parts = ctx.name_tokens
         for k in list(parts):
             parts[k] = fix(parts[k])
             if isinstance(parts[k], _Pending):
                 del parts[k]
-        for k in [k for k in list(self.entity_tokens) if k[0] == cid]:
-            rec = self.entity_tokens.get(k)
-            if rec is None:
-                continue
+        for k in list(ctx.entities):
+            rec = ctx.entities[k]
             rec["token"] = fix(rec["token"])
             if isinstance(rec["token"], _Pending):
-                self.entity_tokens.pop(k, None)
+                ctx.entities.pop(k, None)
 
     @staticmethod
     def _idem_key(borrower_id, conversation_id, request_id, attempt):
@@ -506,43 +500,40 @@ class Gateway:
 
     def _tokenise(self, st):
         t = time.perf_counter()
-        cid, text, rid = st["conversation_id"], st["work_text"], st["request_id"]
+        cid, text, rid, ctx = st["conversation_id"], st["work_text"], st["request_id"], st["ctx"]
         spans = sorted(st.get("spans", []), key=lambda x: x["start"])
         items, deferred, refs = [], [], {}
-        with self._stripe(cid):                                       # plan -> vault batch -> settle is ONE step per conversation (no other request may see the pending references in between)
-            try:
-                known = set(self.vault.tokens(cid, borrower_id=st.get("borrower_id"))) if any(s.get("token") for s in spans) else set()      # THIS borrower's tokens only
-                for s in spans:
-                    refs[id(s)] = self._plan_span(st, s, text[s["start"]:s["end"]], known, items, deferred)
-                answers = [tok for tok, _ in self.vault.tokenize_batch(cid, st.get("borrower_id"), st["purpose"], items,
-                                                                       idempotency_key=self._idem_key(st.get("borrower_id"), cid, rid, st.get("retries", 0)), request_id=rid)] if items else []
-                self._settle_refs(cid, answers)
-                resolve = lambda r: answers[r.k] if isinstance(r, _Pending) else r
-                merged = {}
-                for ref, piece, joined in deferred:
-                    cur = resolve(ref)
-                    got = self.vault.extend(cid, cur, piece=piece, joined=joined)
-                    if isinstance(got, str) and got != cur:                  # the number, put together, is one already held under another token: THAT token stands for it from now on
-                        merged[cur] = got
-                        for key, rec in list(self.entity_tokens.items()):
-                            if key[0] == cid and rec.get("token") == cur:
-                                rec["token"] = got
-                resolved = {k: merged.get(resolve(v), resolve(v)) for k, v in refs.items()}
-                masked = substitute(text, spans, resolved)
-            except VaultError as e:                                   # vault cannot encrypt/store: never send raw
-                self._settle_refs(cid, None)
-                out = {"status": "blocked", "reason": f"vault_error:{e.code}", "trace": st["trace"] + ["tokenise"]}
-                if e.code == "borrower_not_active":                    # the vault confirms an erasure: flush everything remembered about this borrower (also when shared_context is off)
-                    self.forget(cid)
-                    self.forget_borrower(st["borrower_id"] if st.get("borrower_id") is not None else f"conv:{cid}")
-                    self.context_stats["erasure_flushed"] += 1
-                    out["erased"] = True
-                return out
-            except Exception as e:
-                self._settle_refs(cid, None)
-                return {"status": "blocked", "reason": f"vault_error:{type(e).__name__}", "trace": st["trace"] + ["tokenise"]}
+        try:                                                          # no lock: the pending references live in this request's own context copy, no other request can see them
+            known = set(self.vault.tokens(cid, borrower_id=st.get("borrower_id"))) if any(s.get("token") for s in spans) else set()      # THIS borrower's tokens only
+            for s in spans:
+                refs[id(s)] = self._plan_span(st, s, text[s["start"]:s["end"]], known, items, deferred)
+            answers = [tok for tok, _ in self.vault.tokenize_batch(cid, st.get("borrower_id"), st["purpose"], items,
+                                                                   idempotency_key=self._idem_key(st.get("borrower_id"), cid, rid, st.get("retries", 0)), request_id=rid)] if items else []
+            self._settle_refs(ctx, answers)
+            resolve = lambda r: answers[r.k] if isinstance(r, _Pending) else r
+            merged = {}
+            for ref, piece, joined in deferred:
+                cur = resolve(ref)
+                got = self.vault.extend(cid, cur, piece=piece, joined=joined)
+                if isinstance(got, str) and got != cur:                  # the number, put together, is one already held under another token: THAT token stands for it from now on
+                    merged[cur] = got
+                    for rec in ctx.entities.values():
+                        if rec.get("token") == cur:
+                            rec["token"] = got
+            resolved = {k: merged.get(resolve(v), resolve(v)) for k, v in refs.items()}
+            masked = substitute(text, spans, resolved)
+        except VaultError as e:                                   # vault cannot encrypt/store: never send raw
+            self._settle_refs(ctx, None)
+            out = {"status": "blocked", "reason": f"vault_error:{e.code}", "trace": st["trace"] + ["tokenise"]}
+            if e.code == "borrower_not_active":                    # the vault confirms an erasure: nothing of this request may be remembered
+                self.context_stats["erased_seen"] += 1
+                out["erased"] = True
+            return out
+        except Exception as e:
+            self._settle_refs(ctx, None)
+            return {"status": "blocked", "reason": f"vault_error:{type(e).__name__}", "trace": st["trace"] + ["tokenise"]}
         upd = {"masked_text": masked, "trace": st["trace"] + ["tokenise"],
-               "issued": sorted(set(st.get("issued", [])) | {v for v in resolved.values() if isinstance(v, str)})}
+               "issued": sorted(set(st.get("issued", [])) | set(st.get("preexisting", [])) | {v for v in resolved.values() if isinstance(v, str)})}
         if st.get("retries", 0) == 0:                    # first pass: remember what was masked, for the audit survival check
             upd["raw_values"] = [text[s["start"]:s["end"]] for s in spans]
         st["_ev"].add("L2_TOKENISE_COMPLETE", values=len(items), spans=len(spans), ms=round((time.perf_counter() - t) * 1000, 2), attempt=st.get("retries", 0))
@@ -581,7 +572,7 @@ class Gateway:
             while i != -1:
                 survival.append({"label": "RESIDUAL", "start": i, "end": i + len(rawv), "source": "audit"})
                 i = masked.find(rawv, i + len(rawv))
-        util = au.utility(masked)
+        util = au.utility(masked, ignore=st.get("preexisting", ()))                                   # the caller's own (already masked) placeholders are not this gateway's over-masking
         results = {"digit_tripwire": len(digits), "spoken_tripwire": len(spoken), "survival": len(survival), "utility_share": util["share"], "utility_ok": util["ok"],
                    "family2": len(fam2), "rules_rescan": len(rescan)}
         warnings = list(st.get("warnings", []))
@@ -601,12 +592,9 @@ class Gateway:
         ev.add("LEAK_PREVENTED", checks=sum(1 for k in ("digit_tripwire", "spoken_tripwire", "survival", "family2", "rules_rescan") if results[k]))
         return {**base, "audit": "fail", "status": "blocked", "reason": "residual_pii_after_retries"}
 
-    def _replay_key(self, st):
-        return (st["request_id"], st["conversation_id"], hashlib.sha256(st["text"].encode()).hexdigest())
-
     def _llm_dispatch(self, st):
         t = time.perf_counter()
-        cached = self.replies.get(self._replay_key(st))
+        cached = st["ctx"].find_reply(st["request_id"], hashlib.sha256(st["text"].encode()).hexdigest())
         if cached is not None:                                                  # a retry of a request that already got its answer: no second LLM call
             st["_ev"].add("LLM_RESPONDED", outcome="replayed", ms=0)
             return {"llm_reply": cached, "replayed": True, "trace": st["trace"] + ["llm_dispatch(replayed)"]}
@@ -636,9 +624,7 @@ class Gateway:
         # the log gets the masked incoming text + the TOKENISED reply, never rehydrated text
         if not st.get("replayed"):
             self._log({"conversation_id": cid, "text": st["masked_text"], "reply_masked": clean, "warnings": st.get("warnings", [])})
-            self.replies[self._replay_key(st)] = clean                          # only after a successful, sanitised answer (failures are never cached)
-            while len(self.replies) > REPLAY_CACHE_MAX:
-                self.replies.popitem(last=False)
+            st["ctx"].add_reply(st["request_id"], hashlib.sha256(st["text"].encode()).hexdigest(), clean)      # only after a successful, sanitised answer (failures are never cached); saved in the vault at the end
         return {"reply_masked": clean, "trace": st["trace"] + ["sanitise"]}
 
     def _rehydrate_route(self, st):
@@ -690,15 +676,15 @@ class Gateway:
                                      "trace": [], "audience": audience, "borrower_id": borrower_id, "purpose": purpose, "consent_id": consent_id})
         except Exception as e:                                                       # fail closed: whatever escaped a node, the message is BLOCKED and the audit trail says so (it used to raise)
             out = self._crashed(rid, conversation_id, borrower_id, purpose, e)
-        if self.clock() - self._last_sweep > min(30.0, self.history_ttl / 4):          # lazy sweep: the idle TTL holds even without the background thread
-            self.purge_idle()
+        ctx = out.pop("ctx", None)                                                    # the private context copy never leaves this method (not even in internal=True results)
         if (isinstance(text, str) and len(text) <= MAX_MESSAGE_CHARS and not out.get("replayed") and not out.get("erased") and out.get("reason") not in NOT_REMEMBERED
                 and not str(out.get("reason", "")).startswith("consent") and self._encodable(text)):
-            h = self.history.setdefault(conversation_id, []); h.append({"speaker": speaker, "text": text}); del h[:-HISTORY_TURNS]     # bounded: only the window is ever used
-            self.turns[conversation_id] = self.turns.get(conversation_id, 0) + 1
-            self.last_seen[conversation_id] = self.clock()
-            self.owner_of[conversation_id] = borrower_id if borrower_id is not None else f"conv:{conversation_id}"
-            self._sync_out(conversation_id, borrower_id)
+            err = self._commit(conversation_id, borrower_id, ctx, [{"speaker": speaker, "text": text}])      # merge into the vault's latest context + save (TTL); the ONLY place a conversation is kept
+            if err:                                                                   # what the next message depends on could not be stored: withhold this answer (fail closed), like a failed audit write
+                out.update(status="blocked", reason=err, reply="", log_entry="", reply_masked="")
+                ev_ = out.get("_ev")
+                if ev_ is not None:
+                    ev_.add("L3_BLOCKED", reason=err.split(":")[0])
         if self.persistence is not None and borrower_id is not None and out.get("status") in ("ok", "degraded") and not out.get("replayed") and not out.get("erased"):
             try:
                 if self.persistence.record(out.get("request_id"), conversation_id, borrower_id, out.get("purpose") or purpose, consent_id, out.get("masked_text"), out.get("reply_masked")):
@@ -709,8 +695,15 @@ class Gateway:
                 self.persist_stats["failed"] += 1                    # persistence must never block or break a conversation
         ev = out.pop("_ev", None)
         out.pop("_t0", None)
-        if ev is not None and not ev.flush() and self.events.strict:           # the audit trail could not be written: withhold the answer
-            out.update(status="blocked", reason="audit_sink_failed", reply="", log_entry="")
+        if ev is not None:
+            if ev.flush():
+                self.audit_stats["flushed"] += 1
+            else:
+                self.audit_stats["sink_failed"] += 1
+                if self.events.strict:                                          # the audit trail could not be written: withhold the answer
+                    out.update(status="blocked", reason="audit_sink_failed", reply="", log_entry="")
+                else:                                                           # default mode: the message goes through, but the loss is visible to the caller and counted for the operator
+                    out["warnings"] = list(out.get("warnings", [])) + ["audit_event_not_written"]
         ms = (time.perf_counter() - t0) * 1000
         if internal:
             out["ms"] = ms
@@ -729,19 +722,12 @@ class Gateway:
         placeholder-free line) or is already inside the trust boundary. Same limits as handle(): valid ids, text length cap, encodable, borrower not erased. Returns True if remembered."""
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_MESSAGE_CHARS or not self._encodable(text):
             return False
-        if not _is_id(conversation_id) or not (borrower_id is None or _is_id(borrower_id)) or not isinstance(speaker, str) or not speaker:
+        if not _is_id(conversation_id) or not (borrower_id is None or _is_id(borrower_id)) or not _is_speaker(speaker):
             return False
+        if not self.memory:
+            return False                                                               # no conversation memory configured: nothing to put the turn into
         try:
-            with self._stripe(conversation_id):
-                if self._sync_in(conversation_id, borrower_id):                       # the vault says this borrower is erased: remember nothing
-                    return False
-                h = self.history.setdefault(conversation_id, [])
-                h.append({"speaker": speaker, "text": text}); del h[:-HISTORY_TURNS]
-                self.turns[conversation_id] = self.turns.get(conversation_id, 0) + 1
-                self.last_seen[conversation_id] = self.clock()
-                self.owner_of.setdefault(conversation_id, borrower_id if borrower_id is not None else f"conv:{conversation_id}")
-            self._sync_out(conversation_id, borrower_id)
-            return True
+            return self._commit(conversation_id, borrower_id, None, [{"speaker": speaker, "text": text}]) is None      # an erased borrower makes the vault refuse: remembered nothing, False
         except Exception:                                                              # a convenience: it must never break a call
             return False
 
@@ -765,13 +751,7 @@ class Gateway:
             out["_ev"] = ev
         except Exception:
             pass
-        if safe_cid is not None:
-            try:
-                with self._stripe(safe_cid, wait=5.0):
-                    self._settle_refs(safe_cid, None)                                # no pending token reference may outlive a crashed request
-            except Exception:
-                pass
-        self._log({"conversation_id": safe_cid, "blocked": reason})
+        self._log({"conversation_id": safe_cid, "blocked": reason})                  # (no pending token reference can outlive a crashed request: they lived in its private context copy)
         return out
 
     def process(self, request: dict) -> dict[str, Any]:

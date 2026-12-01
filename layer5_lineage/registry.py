@@ -1,7 +1,7 @@
 """Layer 5: lineage registry (the family tree of where a borrower's data ended up).
 
 borrower -> conversation -> log record -> vector chunk -> embedding -> eval item -> vault entry
-Refs look like  'log:L12', 'chunk:V7', 'emb:V7', 'eval:E3', 'vault:<PHONE_1>@c_B0001_1'.
+Refs look like  'log:L12', 'chunk:V7', 'emb:V7', 'eval:E3', 'call:call-1a2b3c4d', 'vault:<PHONE_1>@c_B0001_1'.
 
 The registry is deliberately INCOMPLETE in practice (pipelines forget to register things), so it also keeps
 INVERTED INDEXES (by token, by conversation, by name-hash) that the erasure agent uses to find records the
@@ -20,9 +20,9 @@ import threading
 import warnings
 from collections import defaultdict
 
-KINDS = ("log", "chunk", "emb", "eval", "vault")
+KINDS = ("log", "chunk", "emb", "eval", "call", "vault")
 DEV_KEY = b"lineage-demo-key-change-me"             # tests / demos ONLY; production sets LINEAGE_HMAC_KEY
-STORE_KIND = {"logs": "log", "vector_store": "chunk", "eval_sets": "eval"}     # Layer 4 store name -> ref kind
+STORE_KIND = {"logs": "log", "vector_store": "chunk", "eval_sets": "eval", "calls": "call"}     # Layer 4 store name -> ref kind
 TOKEN_RE = re.compile(r"<[A-Z_]+_\d+>")             # same shape as the gateway's vault placeholders
 FORMAT_VERSION = 2
 
@@ -87,9 +87,19 @@ class LineageRegistry:
             self.name_hash[borrower_id] = h
             self.name_index[h].add(borrower_id)
 
+    _CONV_ID = re.compile(r"[A-Za-z0-9_.:\-]{1,128}")        # the same alphabet the gateway accepts for an id (layer3_gateway/graph.py)
+
     def add_conversation(self, borrower_id, conversation_id):
-        self.conversations[borrower_id].add(conversation_id)
-        self.conv_owner[conversation_id] = borrower_id
+        """A conversation belongs to ONE borrower. A different owner raises (like register() does for a ref): silently re-owning the id made an erasure delete, or keep, the wrong
+        borrower's records. An id that is empty, not a string or not id-shaped is refused (an empty id 'is found' in every text, so the erasure sweep would match every record)."""
+        if not isinstance(conversation_id, str) or not self._CONV_ID.fullmatch(conversation_id):
+            raise ValueError("invalid_conversation_id")
+        with self._lock:
+            owner = self.conv_owner.get(conversation_id)
+            if owner is not None and owner != borrower_id:
+                raise ValueError(f"conversation_owned_by_another_borrower:{conversation_id}")
+            self.conversations[borrower_id].add(conversation_id)
+            self.conv_owner[conversation_id] = borrower_id
 
     def register(self, borrower_id, r, parent=None, relation="derived_from", conversation_id=None, token=None,
                  tokens=None, purpose=None, consent_id=None):
@@ -238,7 +248,7 @@ class LineageRegistry:
                  "conv_index": {c: sorted(r) for c, r in self.conv_index.items()},
                  "name_hash": dict(self.name_hash), "ref_metadata": {r: dict(m) for r, m in self.ref_metadata.items()}}
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"           # unique per writer: two saves at once no longer share (and delete) one temp file
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f)
             f.flush()
@@ -256,7 +266,8 @@ class LineageRegistry:
             r.conversations.setdefault(b, set())
             r.borrower_refs.setdefault(b, set())
             for c in cs:
-                r.add_conversation(b, c)
+                r.conversations[b].add(c)                        # saved data is read back as it is (an older file may hold an id twice): loading must never fail on it
+                r.conv_owner[c] = b
         r.owner = dict(d["owner"])
         for ref_, b in r.owner.items():
             r.borrower_refs.setdefault(b, set()).add(ref_)
