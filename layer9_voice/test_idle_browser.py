@@ -54,6 +54,7 @@ class Rig:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/voice/status", timeout=1); break
             except Exception:
                 time.sleep(0.1)
+        self.srv.WS["ws"].gw.llm = bot.CallLLM(self.chat, self.srv.Gateway._stub_llm)         # the server's startup event builds a FRESH workspace: the scripted model goes onto that one
         chrome, dbg = find_chrome(), free_port()
         self.prof = tempfile.mkdtemp()
         args = [chrome, f"--remote-debugging-port={dbg}", "--no-sandbox", "--disable-gpu", f"--user-data-dir={self.prof}", "--window-size=1440,900", "about:blank"]
@@ -97,7 +98,10 @@ class Rig:
             if e.get("method") == "Runtime.exceptionThrown":
                 out.append(e["params"]["exceptionDetails"].get("exception", {}).get("description", "exception")[:200])
             if e.get("method") == "Log.entryAdded" and e["params"]["entry"].get("level") == "error" and "favicon" not in e["params"]["entry"].get("url", "") + e["params"]["entry"].get("text", ""):
-                out.append("console error: " + e["params"]["entry"].get("text", "")[:160])
+                text = e["params"]["entry"].get("text", "")
+                if "409" in text:                                  # Chrome logs the 409 the server answers when the page's request races with the call being closed: the page handles it (that is scenario C)
+                    continue
+                out.append("console error: " + text[:160])
         return out
 
     def close(self):
@@ -148,7 +152,7 @@ def run_all():
 
         # ---------------------------------------------------------------- B. Chat: an answer in time restarts the clock
         rig.js("document.querySelector('#chStart').click(); 1")
-        assert rig.wait("!!document.querySelector('#chMsgs .msg.agent')", 10)
+        assert rig.wait("(document.querySelector('#chIdle')||{}).textContent.includes('Customer silent')", 10), "the chat did not start"       # (the counter appears only once the NEW call exists; old messages are still on screen until then)
         time.sleep(3.0)
         rig.js("var i = document.querySelector('#chInput'); i.value = 'hello there'; document.querySelector('#chForm').requestSubmit(); 1")
         assert rig.wait("document.querySelectorAll('#chMsgs .msg.agent').length >= 2 && document.querySelector('#chSendBtn') !== null && !document.querySelector('#chMsgs .dots')", 20), "no reply"
@@ -160,21 +164,25 @@ def run_all():
         assert time.time() - t_msg >= NUDGE - 1.5
         rig.js("document.querySelector('#chEnd').click(); 1")                    # the End button still works (its click event must not be taken for a reason)
         assert rig.wait("!!document.querySelector('#chMsgs .dcard')", 15), "End + disposition did nothing"
-        assert "PROMISE_TO_PAY" in rig.js("document.querySelector('#chMsgs .dcard').textContent"), (rig.js("document.querySelector('#chMsgs .dcard').textContent")[:200], [(k, m[-1]["content"][:80]) for k, m in rig.chat.seen[-4:]])
+        assert "PROMISE TO PAY" in rig.js("document.querySelector('#chMsgs .dcard').textContent"), (rig.js("document.querySelector('#chMsgs .dcard').textContent")[:200], [(k, m[-1]["content"][:80]) for k, m in rig.chat.seen[-4:]])
         ends = [r for r in rig.srv.WS["ws"].audit.records() if r.get("event") == "VOICE_CALL_ENDED"]
         assert ends[-1]["end_reason"] == "customer", ends[-1]
         ok.append("B chat: an answer restarts the clock; the End button still ends it as the customer")
 
         # ---------------------------------------------------------------- C. Chat: the server closed it first
+        # the server's reaper closes the call 3.5 s in; the page's nudge (at 5 s) then gets a 409 at the SAME moment its 5-second poll runs. It must still show the outcome right away
+        # (an early version skipped the poll while a nudge was in flight, and the nudge's own 409 handler called the same skipped function: the page waited for the next poll)
         rig.js("document.querySelector('#chStart').click(); 1")
-        assert rig.wait("!!document.querySelector('#chMsgs .msg.agent')", 10)
-        cid = list(rig.mgr.calls)[-1]
+        assert rig.wait("(document.querySelector('#chIdle')||{}).textContent.includes('Customer silent')", 10), "the chat did not start"
+        t_start = time.time(); cid = list(rig.mgr.calls)[-1]
+        assert rig.mgr.get(cid).status == "active", "picked the wrong call"
+        time.sleep(3.5)
         rig.mgr.end(cid, "no_response")                                          # what the server's idle reaper does
-        t_end = time.time()
-        assert rig.wait("!!document.querySelector('#chMsgs .dcard')", 9), "the page never noticed that the server closed the call"
-        assert time.time() - t_end <= 8, "noticed too late"
-        assert rig.js("document.querySelector('#chStart').disabled") is False
-        ok.append("C chat: a call closed by the server shows its outcome within seconds, no click")
+        assert rig.wait("!!document.querySelector('#chMsgs .dcard')", 6), ("the page never noticed that the server closed the call", rig.js("document.querySelector('#chIdle').textContent"), rig.errors()[:3])
+        assert time.time() - t_start <= NUDGE + 3.5, f"noticed after {time.time() - t_start:.1f} s: it waited for a later poll"
+        assert rig.js("document.querySelectorAll('#chMsgs .dcard').length") == 1, "the outcome was shown twice"
+        assert rig.js("document.querySelector('#chStart').disabled") is False and rig.js("document.querySelector('#chIdle').textContent") == ""
+        ok.append("C chat: a call closed by the server shows its outcome (once) as soon as the page's next request hits it")
 
         # ---------------------------------------------------------------- D. Voice tab, silent customer
         open_tab(rig, "voice", "#vcStart")

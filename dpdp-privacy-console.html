@@ -2549,7 +2549,7 @@ textarea.field{height:auto}
      ONCE at the configured time, ends the call as 'no response' at the configured time, and notices a call the server already closed (so the page shows ITS disposition instead of an error
      on the next click). It uses real timestamps, not tick counts: a background tab's timers are throttled. The bot's own lines do not count as the customer being active. */
   function makeIdleClock(o) {
-    let at = Date.now(), nudged = false, tick = null, poll = null, working = false, lim = { nudge: 30, end: 60 };
+    let at = Date.now(), nudged = false, tick = null, poll = null, working = false, syncing = false, lim = { nudge: 30, end: 60 };
     const secs = () => Math.floor((Date.now() - at) / 1000);
     function show(s) {
       o.show(nudged ? `Customer silent for ${s} s · “are you still there?” sent · call closes at ${lim.end} s`
@@ -2563,9 +2563,10 @@ textarea.field{height:auto}
       if (s >= lim.end) { working = true; try { await o.end('no_response'); } finally { working = false; } }
       else if (s >= lim.nudge && !nudged) { nudged = true; show(s); working = true; try { await o.nudge(); } finally { working = false; } }
     }
-    async function sync() {                                      // did the server already close this call?
-      const call = o.call(); if (!call || working) return;
-      try { const st = await api('/voice/call/' + call.call_id); if (st.status !== 'active') { stop(); await o.ended(st); } } catch (e) { /* offline: the clock keeps running */ }
+    async function sync() {                                      // did the server already close this call? (its own guard: it is ALSO called from inside a nudge / end that got a 409, so it must not wait for those)
+      const call = o.call(); if (!call || syncing) return;
+      syncing = true;
+      try { const st = await api('/voice/call/' + call.call_id); if (st.status !== 'active') { stop(); await o.ended(st); } } catch (e) { /* offline: the clock keeps running */ } finally { syncing = false; }
     }
     function stop() { clearInterval(tick); clearInterval(poll); tick = poll = null; nudged = false; o.show(''); }
     return {
